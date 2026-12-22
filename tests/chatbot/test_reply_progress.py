@@ -87,7 +87,7 @@ class ReplyProgressTest(IsolatedAsyncioTestCase):
         await reply_with_split_response(self.target, "回答", progress=self.progress)
         self.target.reply.assert_awaited_once()
 
-    async def test_rejected_photos_keep_sources_and_other_files(self) -> None:
+    async def test_rejected_photos_omit_sources_and_keep_other_files(self) -> None:
         """画像の送信失敗時には成功を前提とした文を残さず、他の添付は再送します。"""
         self.target.reply.side_effect = [discord.Forbidden(Mock(status=403), "denied"), self.status]
         source = "[掲載元](https://example.org/page)"
@@ -96,10 +96,10 @@ class ReplyProgressTest(IsolatedAsyncioTestCase):
         try:
             with self.assertLogs("cogs.chatbot.services.message_delivery", level="WARNING"):
                 await reply_with_split_response(
-                    self.target, "写真を添付しました", files=[photo, file], photos=PhotoDelivery((photo.filename,), source)
+                    self.target, "写真を添付しました", files=[photo, file], photos=PhotoDelivery({photo.filename: source})
                 )
             retry = self.target.reply.await_args_list[-1]
-            if retry.kwargs["files"] != [file] or source not in retry.args[0] or "添付しました" in retry.args[0]:
+            if retry.kwargs["files"] != [file] or source in retry.args[0] or "添付しました" in retry.args[0]:
                 self.fail("送信結果と回答が一致しません")
         finally:
             file.close()
@@ -117,10 +117,22 @@ class ReplyProgressTest(IsolatedAsyncioTestCase):
                     "写真を添付しました",
                     files=[photo],
                     progress=self.progress,
-                    photos=PhotoDelivery((photo.filename,), "掲載元"),
+                    photos=PhotoDelivery({photo.filename: "掲載元"}),
                 )
             correction = self.status.edit.await_args_list[-1].kwargs
-            if "写真1をDiscordに添付できませんでした" not in correction["content"] or "attachments" in correction:
+            if (
+                "写真をDiscordに添付できませんでした" not in correction["content"]
+                or "掲載元" in correction["content"]
+                or "attachments" in correction
+            ):
                 self.fail("不足した添付の案内がありません")
         finally:
             photo.close()
+
+    def test_partial_upload_only_shows_delivered_photos(self) -> None:
+        """一部だけ受理されたときは残った添付の順に掲載元を付けます。"""
+        delivery = PhotoDelivery({"a.jpg": "A", "b.jpg": "B", "c.jpg": "C"})
+        with self.assertLogs("cogs.chatbot.services.message_delivery", level="WARNING"):
+            corrected = delivery.correct(["b.jpg", "c.jpg"])
+        if corrected != ["写真を2枚添付しました。\n写真1 · B\n写真2 · C"] or not delivery.failed:
+            self.fail("実際の添付と掲載元が一致しません")

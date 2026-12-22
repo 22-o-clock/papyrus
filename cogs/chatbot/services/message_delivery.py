@@ -22,16 +22,22 @@ MAX_REPLY_FILES = 10
 class PhotoDelivery:
     """添付予定の検索画像をDiscordの応答と照合し、送信漏れを呼び出し元へ伝えます。"""
 
-    names: tuple[str, ...]
-    sources: str
+    links: dict[str, str]
     failed: bool = False
 
-    def failure_chunks(self, missing: tuple[str, ...]) -> list[str]:
-        """届かなかった写真番号を示し、掲載元のリンクを残します。"""
+    def sources(self) -> str:
+        """添付できた画像だけを表示順に採番します。"""
+        return "\n".join(f"写真{i} · {link}" for i, link in enumerate(self.links.values(), 1))
+
+    def correct(self, delivered: Sequence[str]) -> list[str]:
+        """Discordが受理しなかった画像の説明・掲載元を回答から除外します。"""
         self.failed = True
-        logger.warning("Discord did not accept web photos (count=%d)", len(missing))
-        numbers = "、".join(f"写真{i}" for i, name in enumerate(self.names, 1) if name in missing)
-        return split_discord_response(f"{numbers}をDiscordに添付できませんでした。\n{self.sources}")
+        accepted = {name: self.links[name] for name in delivered if name in self.links}
+        logger.warning("Discord web photo delivery changed (missing=%d)", len(self.links) - len(accepted))
+        self.links = accepted
+        if not self.links:
+            return ["写真をDiscordに添付できませんでした。"]
+        return split_discord_response(f"写真を{len(self.links)}枚添付しました。\n{self.sources()}")
 
 
 def _file_batches(files: Sequence[discord.File]) -> list[list[discord.File]]:
@@ -93,7 +99,7 @@ async def reply_with_split_response(
         target: 最初の返信先。
         content: 送信する本文。
         files: 添付ファイル。送信後のクローズは呼び出し側が行います。
-        photos: 先頭の返信に添付する検索画像と、不達時に残す掲載元。
+        photos: 先頭の返信に添付する検索画像と対応する掲載元。
         progress: 表示済みの進捗があれば最初の返信として使います。
 
     Returns:
@@ -128,9 +134,9 @@ async def _reply_batches(
             if not attachments or exc.status not in {400, 403, 413}:
                 raise
             if index == 0 and photos:
-                # 写真が受理されなかったときは送信前の回答を使わず、掲載元と失敗を伝える。
-                chunks = photos.failure_chunks(photos.names)
-                remaining = [f for f in attachments if f.filename not in photos.names]
+                # 写真が拒否された場合は取得済みの写真の説明やリンクを外し、他の添付を再送する。
+                remaining = [f for f in attachments if f.filename not in photos.links]
+                chunks = photos.correct([])
                 for file in remaining:
                     file.reset()
                 file_batches[0] = remaining
@@ -139,10 +145,9 @@ async def _reply_batches(
             notice = "Discordに添付を送信できませんでした。ファイルの形式・容量と添付権限を確認してください。"
             reply_target = await _send_part(reply_target, first, f"{chunk}\n{notice}" if chunk else notice, None)
         if index == 0 and photos:
-            delivered = {file.filename for file in reply_target.attachments}
-            missing = tuple(name for name in photos.names if name not in delivered)
-            if missing:
-                chunks = photos.failure_chunks(missing)
+            delivered = [file.filename for file in reply_target.attachments if file.filename in photos.links]
+            if delivered != list(photos.links):
+                chunks = photos.correct(delivered)
                 reply_target = await reply_target.edit(
                     content=chunks[0], suppress=True, allowed_mentions=discord.AllowedMentions.none()
                 )

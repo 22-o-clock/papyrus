@@ -179,9 +179,10 @@ class ReplyConversationUseCases:
             f"引用した成果物は1ファイル{limit}バイトまでDiscordへ添付されます。"
             "新しい画像の作成にはgenerate_image、添付の変更にはedit_imageを使用してください。"
             "\n実物の写真や既存の画像をWebから探して見せる依頼にはsearch_web_imagesを使ってください。"
-            "ready_to_attachは画像取得済み・送信前、source_onlyは画像取得不可です。送信完了を断言しないでください。"
+            "ready_to_attachは画像取得済み・送信前です。送信完了を断言しないでください。"
             "写真番号は添付ファイルの番号に合わせてください。掲載元は自動で追記されるためURLの再掲は不要です。"
-            "実物の画像が取得できない場合はその旨を明示し、生成画像を代用しないでください。"
+            "添付できる写真だけを紹介し、希望枚数に足りない場合は用意できた枚数だけを伝えてください。"
+            "0枚なら写真を用意できなかったことを簡潔に伝え、代替リンクの列挙や画像生成はしないでください。"
         )
         images = ImageGeneration(self.client, limit)
         web_images = WebImages(self.client, limit)
@@ -206,13 +207,12 @@ class ReplyConversationUseCases:
             inputs = await self.rebuild(state, message.id, tools)
             result = await self._run(agent, inputs, None)
         text, files = await collect_reply_files(self.client, result, [*web_images.files, *images.images], limit)
+        photos = PhotoDelivery(web_images.links) if web_images.files else None
         response = GeneratedReply(
             result.last_response_id,
-            "\n".join(filter(None, [text, web_images.sources])),
+            "\n".join(filter(None, [text, photos.sources() if photos else ""])),
             files,
-            PhotoDelivery(tuple(photo.filename for photo in web_images.files), web_images.sources)
-            if web_images.files
-            else None,
+            photos,
         )
         if not response.output_text and not response.files:
             error_message = "モデルから回答本文が返りませんでした。"

@@ -23,6 +23,7 @@ from openai.types.responses.response_output_text import AnnotationContainerFileC
 from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, ReplyConversation
 from cogs.chatbot.services.conversation_agent import build_agent_tools
 from cogs.chatbot.services.conversation_tools import ConversationTools
+from cogs.chatbot.services.web_images import MAX_CANDIDATES, WebImages
 from cogs.chatbot.use_cases.reply_conversation import ReplyConversationUseCases
 
 
@@ -521,7 +522,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             type="function_call",
             call_id="call_search",
             name="search_web_images",
-            arguments='{"query":"東京タワー"}',
+            arguments='{"query":"東京タワー","count":3}',
         )
         photo = {
             "type": "image_result",
@@ -542,8 +543,15 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
                     photo,
                     photo,
                     {**photo, "image_url": None, "thumbnail_url": "https://example.org/b.jpg"},
-                    {**photo, "image_url": "https://example.org/c.jpg"},
-                    {**photo, "image_url": "https://example.org/d.jpg"},
+                    {
+                        **photo,
+                        "image_url": "https://example.org/c.jpg",
+                        "source_website_url": "https://example.org/blocked",
+                        "caption": "UNAVAILABLE",
+                    },
+                    {**photo, "image_url": "https://example.org/copy.jpg"},
+                    {**photo, "image_url": "https://example.org/d.jpg", "source_website_url": "https://example.org/alternate"},
+                    {**photo, "image_url": "https://example.org/extra.jpg"},
                 ],
             }
         )
@@ -552,13 +560,15 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             Response.model_construct(id="resp_search", usage=None, output=[search]),
             answer(),
         ]
-        names = ["web-photo-1.jpg", "web-photo-2.jpg"]
+        names = ["web-photo-1.jpg", "web-photo-2.jpg", "web-photo-3.jpg"]
         uploaded = [SimpleNamespace(filename=name) for name in names]
         self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4, attachments=uploaded))
         self.tools.snapshot.return_value = message(4, 3, assistant=True)
 
         async def fetch(urls: tuple[str, ...], _limit: int) -> tuple[bytes, str, str] | None:
-            return None if urls[0].endswith("c.jpg") else (b"photo", "jpg", urls[0])
+            if urls[0].endswith("c.jpg"):
+                return None
+            return urls[0].replace("copy.jpg", "a.jpg").encode(), "jpg", urls[0]
 
         with (
             patch("cogs.chatbot.observability._record_increment", new=AsyncMock()) as usage,
@@ -569,20 +579,49 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         call_args = self.incoming.reply.await_args_list[0]
         ensure([f.filename for f in call_args.kwargs["files"]] == names)
         ensure(call_args.kwargs["suppress_embeds"] and "embeds" not in call_args.kwargs)
-        ensure("画像取得不可" in call_args.args[0] and "サムネイル" in call_args.args[0])
+        ensure("画像取得不可" not in call_args.args[0] and "サムネイル" in call_args.args[0])
+        ensure("blocked" not in call_args.args[0] and "alternate" in call_args.args[0])
         ensure(photo["source_website_url"] in call_args.args[0])
         tool_output = str(self.responses.create.await_args_list[2].kwargs["input"])
-        ensure("source_only" in tool_output and "ready_to_attach" in tool_output and "displayed_images" not in tool_output)
+        ensure("blocked" not in tool_output and "UNAVAILABLE" not in tool_output and "alternate" in tool_output)
+        ensure("ready_to_attach" in tool_output and "source_only" not in tool_output)
         search_request = self.responses.create.await_args_list[1].kwargs
         ensure(search_request["input"] == "東京タワー" and search_request["store"] is False)
         ensure(search_request["include"] == ["web_search_call.results"])
-        ensure(search_request["tools"][0]["image_settings"]["max_results"] == download.await_count)
+        ensure(search_request["tools"][0]["image_settings"]["max_results"] == MAX_CANDIDATES)
+        ensure(download.await_count == MAX_CANDIDATES - 1)
         increments = [item.args[0] for item in usage.await_args_list]
         ensure([item.operation for item in increments] == ["reply_generation", "web_image_search", "reply_generation"])
         ensure([item.web_search_calls for item in increments] == [0, 1, 0])
         turn = self.repository.turns[4]
         ensure(turn.response_id == "resp_new")
         ensure(turn.calls == [{"name": "search_web_images", "status": "completed", "requested_by_message_id": "3"}])
+
+    async def test_no_usable_photo_does_not_expose_failed_sources(self) -> None:
+        """取得に全て失敗したとき、回答生成用の結果と返信のどちらにも掲載元を残しません。"""
+        search = ResponseFunctionWebSearch.model_validate(
+            {
+                "id": "ws_empty",
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "search", "query": "塔"},
+                "results": [
+                    {
+                        "type": "image_result",
+                        "image_url": "https://example.org/x.jpg",
+                        "source_website_url": "https://example.org/blocked",
+                        "caption": "BLOCKED",
+                    }
+                ],
+            }
+        )
+        self.responses.create.return_value = Response.model_construct(id="resp_empty", usage=None, output=[search])
+        photos = WebImages(cast("Any", self.client), 1024)
+        tool = photos.tool(ReplyConversation(), 3)
+        with patch("cogs.chatbot.services.web_images.fetch_image", return_value=None):
+            output = await tool.on_invoke_tool(cast("Any", None), '{"query":"塔","count":1}')
+        ensure(json.loads(output) == {"requested": 1, "image_results": []})
+        ensure(not photos.files and not photos.links)
 
     async def test_sdk_generates_and_delivers_image_with_conversation_state(self) -> None:
         """実際のRunnerから画像生成を呼び、画像返信を継続点として保存します。"""
