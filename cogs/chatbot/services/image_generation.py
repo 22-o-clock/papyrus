@@ -15,7 +15,7 @@ from cogs.chatbot.models.reply_conversation import ReplyConversation
 from cogs.chatbot.observability import observe_chatbot_api_call
 from cogs.chatbot.services.conversation_tools import ConversationTools
 
-IMAGE_MODEL = "gpt-image-2.5-flare"
+IMAGE_MODEL = "gpt-image-2.6-flare"
 MAX_SOURCE_IMAGES = 16
 MAX_SOURCE_BYTES = 50_000_000
 

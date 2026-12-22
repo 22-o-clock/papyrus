@@ -68,7 +68,8 @@ GPT-6.2 Solとプロファイル用のGPT-6 Lunaは、通常入力・キャッ�
 
 ## 画像生成
 
-- `image_generation` はGPT Image 2.5 FlareのImages APIを使用し、呼び出しごとのusageを保存する。
+- 生成・編集にはGPT Image 2.6 FlareのImages APIを使用し、呼び出しごとのusageを保存する。
+  過去のレポートを再集計できるようにGPT Image 2.5 Flareの単価も保持する。
 - テキスト入力は100万トークン当たり$5、画像入力は$8、画像出力は$30として推定額に含める。
 - 編集も `image_generation` として集計する。`image_input_tokens` は入力トークンの内数として保存し、
   テキスト入力との二重計上を避ける。既存の集計行は0で補完する。

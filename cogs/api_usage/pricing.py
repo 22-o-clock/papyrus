@@ -42,6 +42,16 @@ class EstimatedUsageCost:
 
 MODEL_PRICES: dict[str, tuple[ModelPrice, ...]] = {
     # 生成・編集の画像入力とテキスト入力を分離し、出力には画像トークンの単価を使用する。
+    "gpt-image-2.6-flare": (
+        ModelPrice(
+            datetime.date(2026, 12, 22),
+            Decimal("5.00"),
+            Decimal("1.25"),
+            Decimal("5.00"),
+            Decimal("30.00"),
+            image_input_per_million=Decimal("8.00"),
+        ),
+    ),
     "gpt-image-2.5-flare": (
         ModelPrice(
             datetime.date(2026, 10, 21),

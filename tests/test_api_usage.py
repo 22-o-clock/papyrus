@@ -285,6 +285,9 @@ class ApiUsageAggregationTest(TestCase):
         row = create_usage("image_generation", "gpt-image-2.5-flare", input_tokens=100, output_tokens=1_000)
         row.usage_date = datetime.date(2026, 10, 21)
         ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("0.0305"))
+        row.model = "gpt-image-2.6-flare"
+        row.usage_date = datetime.date(2026, 12, 22)
+        ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("0.0305"))
 
     def test_image_editing_charges_image_and_text_inputs_separately(self) -> None:
         """画像入力を通常入力と二重計上せず、画像単価で計算します。"""
@@ -296,6 +299,9 @@ class ApiUsageAggregationTest(TestCase):
         ensure_equal(usage.input_tokens, 300)
         ensure_equal(usage.image_input_tokens, 200)
         ensure_equal(usage.model_cost, Decimal("0.0321"))
+        row.model = "gpt-image-2.6-flare"
+        row.usage_date = datetime.date(2026, 12, 22)
+        ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("0.0321"))
 
     def test_unknown_model_is_explicitly_marked(self) -> None:
         usage = aggregate_feature_usages([create_usage("draft_generation", "unknown-model", input_tokens=10_000)])[0]
@@ -430,7 +436,7 @@ class OpenAIUsageClientTest(IsolatedAsyncioTestCase):
             with self.subTest(completions=completion_images, images=endpoint_images):
                 client = OpenAIOrganizationUsageClient("test-key", project_id="test-project")
                 image_row = {
-                    "model": "gpt-image-2.5-flare",
+                    "model": "gpt-image-2.6-flare",
                     "num_model_requests": 2,
                     "input_tokens": 100,
                     "output_tokens": 1_000,
@@ -450,13 +456,13 @@ class OpenAIUsageClientTest(IsolatedAsyncioTestCase):
                         ]
                     ),
                 ):
-                    summary = await client.fetch_daily_summary(datetime.date(2026, 10, 21))
+                    summary = await client.fetch_daily_summary(datetime.date(2026, 12, 22))
                 ensure_equal(summary.image_requests, 2)
                 ensure_equal([usage.model for usage in summary.completion_usage], ["gpt-6-luna"])
                 rows = [
                     create_usage("reply_generation", "gpt-6-luna", input_tokens=50, output_tokens=10),
                     create_usage(
-                        "image_generation", "gpt-image-2.5-flare", success_count=2, input_tokens=100, output_tokens=1_000
+                        "image_generation", "gpt-image-2.6-flare", success_count=2, input_tokens=100, output_tokens=1_000
                     ),
                 ]
                 for row in rows:

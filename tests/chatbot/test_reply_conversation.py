@@ -406,7 +406,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         ensure(sent_call.args == ("answer",))
         ensure(sent_call.kwargs["files"][0].filename == "generated-1.png")
         ensure("iVBOR" not in self.repository.turns[4].model_dump_json())
-        ensure(self.client.images.generate.await_args.kwargs["model"] == "gpt-image-2.5-flare")
+        ensure(self.client.images.generate.await_args.kwargs["model"] == "gpt-image-2.6-flare")
 
     async def test_sdk_edits_reply_attachment_and_delivers_result(self) -> None:
         """返信先の画像編集をRunnerから呼び、本文と結果を一緒に送信します。"""
