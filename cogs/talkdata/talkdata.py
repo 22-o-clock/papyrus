@@ -1,9 +1,21 @@
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from logging import getLogger
 
-from discord import ForumChannel, Interaction, Member, Message, RawMessageUpdateEvent, TextChannel, Thread, app_commands
+from discord import (
+    AllowedMentions,
+    File,
+    ForumChannel,
+    Interaction,
+    Member,
+    Message,
+    RawMessageUpdateEvent,
+    TextChannel,
+    Thread,
+    app_commands,
+)
 from discord.ext import commands, tasks
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
@@ -19,13 +31,14 @@ from cogs.talkdata.database import (
 )
 from core.exception import MissingRequiredRoleError
 from core.runtime_environment import get_runtime_environment
+from core.tools.discord_markdown import DISCORD_CONTENT_LIMIT, CannotSplitError, discord_length, split_discord_text
+from core.tools.replies import UNAVAILABLE_REPLY_PREFIX, format_reply_prefix
 
 logger = getLogger(__name__)
 JST = timezone(timedelta(hours=9))
 type MessageChannel = TextChannel | Thread
 DELETED_STATUS = 1
 EDITED_STATUS = 2
-REPLY_SUMMARY_LENGTH = 20
 MAX_FAILED_CONNECTION_CHECKS = 5
 
 
@@ -123,6 +136,33 @@ async def insert_channel_history(session: AsyncSession, channel: MessageChannel)
     """指定チャンネルの取得可能な全履歴を古い順に保存する。"""
     async for message in channel.history(limit=None, oldest_first=True):
         await insert_message(session, message)
+
+
+async def _send_history(interaction: Interaction, entries: list[str]) -> None:
+    """履歴単位で投稿にまとめ、単独でも上限を超える履歴だけを分割する。"""
+    mentions = AllowedMentions.none()
+    pending = ""
+    for entry in entries:
+        combined = f"{pending}\n{entry}" if pending else entry
+        if discord_length(combined) <= DISCORD_CONTENT_LIMIT:
+            pending = combined
+            continue
+        if pending:
+            await interaction.followup.send(pending, allowed_mentions=mentions)
+            pending = ""
+        try:
+            # 冒頭の日時や引用だけで投稿を切らないよう、上限の半分以降で改行などを探す。
+            parts = split_discord_text(entry, minimum_length=DISCORD_CONTENT_LIMIT // 2)
+        except CannotSplitError:
+            # 単一のURLなど書式を維持して分割できない履歴も欠落させない。
+            file = File(BytesIO(entry.encode("utf-8")), filename="history.txt")
+            await interaction.followup.send(file=file, allowed_mentions=mentions)
+            continue
+        for part in parts[:-1]:
+            await interaction.followup.send(part, allowed_mentions=mentions)
+        pending = parts[-1] if parts else ""
+    if pending:
+        await interaction.followup.send(pending, allowed_mentions=mentions)
 
 
 class TalkData(commands.Cog):
@@ -258,6 +298,7 @@ class TalkData(commands.Cog):
         if interaction.guild is None:
             error_message = "Guild内で実行してください。"
             raise TypeError(error_message)
+        await interaction.response.defer(thinking=True)
         async with self.db.session() as session:
             messages = (
                 await session.scalars(
@@ -268,10 +309,11 @@ class TalkData(commands.Cog):
             if author is None:
                 error_message = f"対応するメンバーがDB内に見つかりませんでした…💦: {message.author.id}"
                 raise TalkDataNotFoundError(error_message)
-            body = [f"[このメッセージ](<{message.jump_url}>)の編集履歴を表示します:", author.display_name]
+            entries = [f"[このメッセージ](<{message.jump_url}>)の編集履歴を表示します:\n{author.display_name}"]
             for previous in messages:
-                body.extend(await self._format_message(session, interaction.guild.id, previous))
-        await interaction.response.send_message("\n".join(body))
+                lines = await self._format_message(session, interaction.guild.id, previous)
+                entries.append("\n".join(lines))
+        await _send_history(interaction, entries)
 
     @talkdata.command(name="message_history", description="指定メンバーの削除・編集済みメッセージを表示します。")
     @app_commands.describe(member="対象メンバー", start="開始時刻 YYYY-MM-DD HH-MM", end="終了時刻 YYYY-MM-DD HH-MM")
@@ -296,6 +338,7 @@ class TalkData(commands.Cog):
         if interaction.channel_id is None or interaction.guild_id is None:
             error_message = "Guild内のチャンネルで実行してください。"
             raise TypeError(error_message)
+        await interaction.response.defer(thinking=True)
         async with self.db.session() as session:
             messages = (
                 await session.scalars(
@@ -310,33 +353,33 @@ class TalkData(commands.Cog):
                 )
             ).all()
             if not messages:
-                await interaction.response.send_message("該当するメッセージが見つかりませんでした。", ephemeral=True)
+                await interaction.delete_original_response()
+                await interaction.followup.send("該当するメッセージが見つかりませんでした。", ephemeral=True)
                 return
-            body = [
-                f"{start_at:%Y-%m-%d %H:%M}から{end_at:%Y-%m-%d %H:%M}の間にこのチャンネルで削除された投稿を表示します:",
-                member.display_name,
-            ]
+            period = f"{start_at:%Y-%m-%d %H:%M}から{end_at:%Y-%m-%d %H:%M}"
+            entries = [f"{period}の間にこのチャンネルで編集・削除された投稿を表示します:\n{member.display_name}"]
             for message in messages:
-                body.extend(await self._format_message(session, interaction.guild_id, message))
+                lines = await self._format_message(session, interaction.guild_id, message)
                 if message.status == DELETED_STATUS:
-                    body.append("(削除済)")
+                    lines.append("(削除済)")
                 elif message.status == EDITED_STATUS:
                     url = f"https://discord.com/channels/{interaction.guild_id}/{interaction.channel_id}/{message.id}"
-                    body.append(f"[(編集済)](<{url}>)")
-        await interaction.response.send_message("\n".join(body))
+                    lines.append(f"[(編集済)](<{url}>)")
+                entries.append("\n".join(lines))
+        await _send_history(interaction, entries)
 
     async def _format_message(self, session: AsyncSession, guild_id: int, message: DiscordMessage) -> list[str]:
         lines = [message.post_time.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S")]
         if message.reply_id:
-            reply = await session.get(DiscordMessage, (message.reply_id, message.reply_edit_count))
-            if reply is None:
-                error_message = f"返信元メッセージがDB内に見つかりませんでした: {message.reply_id}"
-                raise TalkDataNotFoundError(error_message)
-            log = await self.db.get_message_log(session, reply.id, reply.edit_count)
-            summary = log.content[:REPLY_SUMMARY_LENGTH].replace("\n", "")
-            summary += "…" if len(log.content) > REPLY_SUMMARY_LENGTH else ""
-            url = f"https://discord.com/channels/{guild_id}/{log.channel_id}/{reply.id}"
-            lines.append(f"> [***in reply to @{log.name}:*** {summary}](<{url}>)")
+            try:
+                log = await self.db.get_message_log(session, message.reply_id, message.reply_edit_count)
+            except TalkDataNotFoundError:
+                logger.warning("Missing referenced message %s in TalkData", message.reply_id)
+                prefix = UNAVAILABLE_REPLY_PREFIX
+            else:
+                url = f"https://discord.com/channels/{guild_id}/{log.channel_id}/{message.reply_id}"
+                prefix = format_reply_prefix(log.name, log.content, url)
+            lines.append(prefix.rstrip("\n"))
         lines.append(message.content)
         lines.extend(f"<{url}>" for url in message.attachment.split(",") if url)
         lines.append("")
