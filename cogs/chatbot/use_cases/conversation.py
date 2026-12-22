@@ -1,6 +1,5 @@
 import asyncio
 import datetime
-import hashlib
 from logging import getLogger
 
 import discord
@@ -28,7 +27,7 @@ from cogs.chatbot.responses_api import (
     ReactionInMemory,
     ShortTermMemory,
 )
-from cogs.chatbot.services.conversation_tools import ConversationTools
+from cogs.chatbot.services.conversation_tools import ConversationTools, embed_image_id
 from cogs.chatbot.services.history_sync import get_history_sync_after
 from cogs.chatbot.services.reaction_context import (
     collect_message_reactions,
@@ -547,8 +546,7 @@ class ConversationUseCases:
             if len(embed_image_urls) == EMBED_IMAGE_MAX_COUNT:
                 break
         for position, url in enumerate(embed_image_urls):
-            digest = hashlib.blake2b(f"{message.id}:{url}".encode(), digest_size=8).digest()
-            attachment_id = -(int.from_bytes(digest, "big", signed=False) & ((1 << 63) - 1))
+            attachment_id = embed_image_id(message.id, url)
             media.append((attachment_id, url, f"embed-image-{position + 1}", None, "image"))
 
         for attachment_id, url, filename, content_type, kind in media:

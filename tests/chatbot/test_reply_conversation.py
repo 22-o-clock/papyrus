@@ -268,6 +268,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             author=SimpleNamespace(id=12, display_name="user"),
             created_at=datetime.datetime.now(datetime.UTC),
             attachments=[attachment],
+            embeds=[],
             reference=None,
         )
         tools = ConversationTools(Mock(), self.tools.messages, Mock(), Mock(user=SimpleNamespace(id=20)), Mock())

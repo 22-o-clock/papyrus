@@ -67,6 +67,7 @@ class ConversationMessage(BaseModel):
     parent_channel_id: int | None = None
     is_assistant: bool = False
     attachments: list[ConversationAttachment] = Field(default_factory=list)
+    embeds: list[dict[str, Any]] = Field(default_factory=list)
 
     def as_input(self, *, include_media: bool, budget: FileInputBudget | None = None) -> dict[str, Any]:
         """投稿をResponses APIの入力へ変換します。
@@ -77,7 +78,7 @@ class ConversationMessage(BaseModel):
 
         Returns:
             ユーザー投稿は本文、チャンネルIDを除いたメタデータ、添付本体の順の入力。
-            Bot投稿は回答本文だけを持つ入力。
+            Bot投稿は回答本文と、存在する場合は埋め込み情報を持つ入力。
 
         """
         metadata = self.model_dump(exclude={"content", "channel_id", "attachments"})
@@ -91,7 +92,10 @@ class ConversationMessage(BaseModel):
             budget = budget or FileInputBudget()
             parts.extend(part for attachment in self.attachments if (part := attachment.input_part(budget)))
         if self.is_assistant:
-            return {"role": "assistant", "content": self.content}
+            content = self.content
+            if self.embeds:
+                content += "\n" + json.dumps({"embeds": self.embeds}, ensure_ascii=False)
+            return {"role": "assistant", "content": content}
         return {"role": "user", "content": parts}
 
 

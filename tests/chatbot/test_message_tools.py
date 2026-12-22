@@ -159,6 +159,56 @@ class MessageToolsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue({"search_messages", "get_message", "get_message_context", "get_member"} <= names)
 
 
+class EmbedToolsTest(unittest.IsolatedAsyncioTestCase):
+    """返信入力と投稿の再取得で同じEmbedを利用できることを検証します。"""
+
+    def setUp(self) -> None:
+        self.embed = discord.Embed(title="案内", description="説明").add_field(name="時刻", value="12時")
+        self.embed.set_footer(text="備考").set_author(name="作者").set_thumbnail(url="https://example.org/thumb.png")
+        self.post = Mock(
+            id=42,
+            content="",
+            reference=None,
+            attachments=[],
+            embeds=[self.embed],
+            jump_url="https://discord.com/channels/1/10/42",
+        )
+        self.post.channel.id = 10
+        self.post.author = SimpleNamespace(id=30, display_name="person")
+        self.post.created_at = discord.utils.snowflake_time(42)
+        self.messages = Mock(get_attachments=AsyncMock(return_value=[]))
+        self.tools: Any = ConversationTools(Mock(), self.messages, Mock(), Mock(user=SimpleNamespace(id=20)), Mock())
+        self.tools.channel = AsyncMock(return_value=Mock(fetch_message=AsyncMock(return_value=self.post)))
+
+    async def test_embed_only_input_and_legacy_snapshot(self) -> None:
+        snapshot = await self.tools.snapshot(self.post)
+        parts = snapshot.as_input(include_media=False)["content"]
+        data = json.loads(parts[1]["text"])["metadata"]["embeds"][0]
+        self.assertEqual(data["fields"][0]["value"], "12時")
+        self.assertEqual(data["author"]["name"], "作者")
+        self.assertEqual(data["footer"]["text"], "備考")
+        legacy = ConversationMessage.model_validate(snapshot.model_dump(exclude={"embeds"}))
+        self.assertEqual(legacy.embeds, [])
+        self.post.author.id = 20
+        assistant = (await self.tools.snapshot(self.post)).as_input(include_media=False)
+        self.assertEqual(assistant["role"], "assistant")
+        self.assertEqual(json.loads(assistant["content"])["embeds"][0]["title"], "案内")
+
+    async def test_live_image_without_analysis_and_removal(self) -> None:
+        args = {"channel_id": "10", "message_id": "42"}
+        data = json.loads(await self.tools.execute("get_message", json.dumps(args)))["embeds"][0]
+        image_id = data["thumbnail"]["attachment_id"]
+        self.assertLess(int(image_id), 0)
+        self.assertNotIn("attachment_id", self.embed.to_dict()["thumbnail"])
+        request = json.dumps({**args, "attachment_id": image_id})
+        result = await self.tools.execute("get_attachment", request)
+        self.assertEqual(result, [{"type": "input_image", "image_url": "https://example.org/thumb.png"}])
+        self.messages.get_attachments.return_value = [SimpleNamespace(id=int(image_id))]
+        self.post.embeds.clear()
+        with self.assertRaises(ValueError):
+            await self.tools.execute("get_attachment", request)
+
+
 class MemberToolsTest(unittest.IsolatedAsyncioTestCase):
     """公開プロフィールと画像の選択、所属確認を検証します。"""
 
