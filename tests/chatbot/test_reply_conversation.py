@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import datetime
 import json
@@ -407,7 +408,8 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         params = self.responses.create.call_args.kwargs
         ensure(params["previous_response_id"] == "resp_old")
         ensure(params["model"] == "gpt-6.2-sol")
-        ensure(params["context_management"] == [{"type": "compaction", "compact_threshold": 30_000}])
+        ensure(params["context_management"] == [{"type": "compaction", "compact_threshold": 100_000}])
+        ensure(params["parallel_tool_calls"] is True)
         self.responses.input_tokens.count.assert_not_awaited()
         ensure(len(params["input"]) == 1)
         ensure("custom" in params["instructions"])
@@ -788,6 +790,70 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         self.client.images.edit.assert_awaited_once()
         ensure(self.repository.turns[4].response_id == "resp_new")
         ensure(self.repository.turns[4].calls[0]["name"] == "edit_image")
+
+    async def test_sdk_limits_concurrent_discord_calls_and_matches_results(self) -> None:
+        """4件を一度に要求しても実行は最大3件で、結果が元の呼び出しに対応します。"""
+        self.repository.messages[3] = message(3)
+        self.tools.snapshot.return_value = message(4, 3, assistant=True)
+        self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4))
+        calls = [
+            ResponseFunctionToolCall(
+                id=f"fc_{i}",
+                type="function_call",
+                call_id=f"call_{i}",
+                name="get_message",
+                arguments=json.dumps({"channel_id": "10", "message_id": str(i)}),
+            )
+            for i in range(1, 5)
+        ]
+        self.responses.create.side_effect = [Response.model_construct(id="resp_tools", usage=None, output=calls), answer()]
+        expected_peak = 3
+        active = peak = 0
+        ready = asyncio.Event()
+
+        async def fetch(_name: str, arguments: str) -> str:
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            if active == expected_peak:
+                ready.set()
+            await asyncio.wait_for(ready.wait(), 2)
+            active -= 1
+            return json.loads(arguments)["message_id"]
+
+        self.tools.execute.side_effect = fetch
+        await self.engine.respond(self.incoming, self.tools, None)
+        ensure(peak == expected_peak)
+        outputs = self.responses.create.call_args.kwargs["input"]
+        ensure({item["call_id"]: item["output"] for item in outputs} == {f"call_{i}": str(i) for i in range(1, 5)})
+
+    async def test_image_tools_share_one_lock_per_reply(self) -> None:
+        """同じ回答内の画像検索・選択・生成・編集は同時実行しません。"""
+        active = peak = 0
+
+        async def invoke(_context: object, _arguments: str) -> str:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0)
+            active -= 1
+            return "ok"
+
+        def tool(name: str) -> FunctionTool:
+            return FunctionTool(
+                name=name, description=name, params_json_schema={"type": "object", "properties": {}}, on_invoke_tool=invoke
+            )
+
+        images, web = Mock(), Mock()
+        images.tool.return_value = tool("generate_image")
+        images.edit_tool.return_value = tool("edit_image")
+        web.tool.return_value = tool("search_web_images")
+        web.selection_tool.return_value = tool("select_web_images")
+        tools = build_agent_tools(self.tools, ReplyConversation(), 1, images, web)
+        outputs = await asyncio.gather(
+            *(t.on_invoke_tool(Mock(), "{}") for t in tools if isinstance(t, FunctionTool) and "image" in t.name)
+        )
+        ensure(outputs == ["ok"] * 4 and peak == 1)
 
     async def test_sdk_executes_attachment_and_continues_with_native_media(self) -> None:
         """実際のRunnerでツール実行から画像・PDF付きの継続生成までを検証します。"""
