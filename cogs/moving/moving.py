@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+from dataclasses import dataclass, field
 from datetime import timedelta, timezone
 from logging import getLogger
 from typing import Any
@@ -10,11 +11,11 @@ from discord import ForumChannel, Interaction, Member, Message, TextChannel, Thr
 from discord.ext import commands
 
 from core.exception.exception import ArgumentError, MissingRequiredRoleError
-from core.tools.webhook import fetch_webhook
+from core.tools.replies import fetch_reply_prefix
+from core.tools.webhook import fetch_webhook, webhook_content
 
 WEBHOOK_NAME = "papyrus-moving"
 MESSAGE_URL_PATTERN = re.compile(r"https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/channels/\d+/\d+/(\d+)(?:\?.*)?$")
-REPLY_PREVIEW_LENGTH = 20
 SEND_INTERVAL_SECONDS = 1.5
 JST = timezone(timedelta(hours=9))
 logger = getLogger(__name__)
@@ -47,31 +48,27 @@ async def thread_overlap_detection(channel: TextChannel, thread_name: str) -> No
         raise ArgumentError(error_message)
 
 
-async def _reply_prefix(message: Message, url_map: dict[int, str]) -> str:
-    """移動先または移動元の返信先へリンクするプレフィックスを作る。"""
-    if message.reference is None or message.reference.message_id is None:
-        return ""
+@dataclass
+class CopyProgress:
+    """一回のコピー内で返信先の対応と送信結果を保持する。"""
 
-    try:
-        referenced = await message.channel.fetch_message(message.reference.message_id)
-    except discord.NotFound:
-        if isinstance(message.channel, Thread) and isinstance(message.channel.parent, TextChannel):
-            referenced = await message.channel.parent.fetch_message(message.reference.message_id)
-        else:
-            raise
+    urls: dict[int, str] = field(default_factory=dict)
+    failed: int = 0
+    missing_replies: int = 0
 
-    url = url_map.get(referenced.id, referenced.jump_url)
-    preview = referenced.clean_content[:REPLY_PREVIEW_LENGTH].replace("\n", "")
-    ellipsis = "…" if len(referenced.clean_content) > REPLY_PREVIEW_LENGTH else ""
-    return f"> [***in reply to @{referenced.author.display_name}:*** {preview}{ellipsis}](<{url}>)\n"
+    def summary(self) -> str:
+        """返信元だけが取得できない場合も本文の送信結果で集計する。"""
+        return f"コピー結果\n成功 {len(self.urls)}件 / 失敗 {self.failed}件\n返信元の取得失敗 {self.missing_replies}件"
 
 
-async def create_webhook_message(message: Message, url_map: dict[int, str]) -> dict[str, Any]:
+async def create_webhook_message(message: Message, progress: CopyProgress) -> dict[str, Any]:
     """元メッセージを変更せず、Webhook送信用の要素を作成する。"""
-    content = await _reply_prefix(message, url_map) + message.content
-
-    if message.stickers:
-        content += str(message.stickers[0].url)
+    ref_id = message.reference.message_id if message.reference else None
+    copied_url = progress.urls.get(ref_id) if ref_id else None
+    prefix, missing = await fetch_reply_prefix(message, copied_url)
+    if missing:
+        progress.missing_replies += 1
+    suffix = str(message.stickers[0].url) if message.stickers else ""
 
     if interaction_metadata := message.interaction_metadata:
         user = interaction_metadata.user
@@ -84,16 +81,17 @@ async def create_webhook_message(message: Message, url_map: dict[int, str]) -> d
                     member = None
             if member is not None:
                 user = member
-        content = f"> ***@{user.display_name}** invoked an interaction:*\n" + content
+        prefix = f"> ***@{user.display_name}** invoked an interaction:*\n" + prefix
 
     if message.edited_at is not None:
-        content += " *(edited)*"
+        suffix += " *(edited)*"
 
+    files = [await attachment.to_file() for attachment in message.attachments]
     return {
-        "content": content,
+        "content": webhook_content(message.content, files, prefix=prefix, suffix=suffix),
         "username": message.author.display_name + message.created_at.astimezone(JST).strftime(" (%Y/%m/%d %H:%M)"),
         "avatar_url": message.author.display_avatar.url,
-        "files": [await attachment.to_file() for attachment in message.attachments],
+        "files": files,
         "embeds": message.embeds,
         "allowed_mentions": discord.AllowedMentions.none(),
     }
@@ -103,21 +101,24 @@ async def send_copy_via_webhook(
     hook: Webhook,
     destination: Thread | TextChannel,
     message: Message,
-    url_map: dict[int, str],
+    progress: CopyProgress,
     interval: float = SEND_INTERVAL_SECONDS,
 ) -> None:
     """メッセージをWebhookで複製し、元IDと複製先URLの対応を更新する。"""
     try:
         sent_message = await hook.send(
-            **(await create_webhook_message(message, url_map)),
+            **(await create_webhook_message(message, progress)),
             thread=destination if isinstance(destination, Thread) else discord.utils.MISSING,
             wait=True,
         )
     except discord.HTTPException:
+        progress.failed += 1
         logger.exception("Failed to copy message via webhook: message_id=%s", message.id)
     else:
         if sent_message is not None:
-            url_map[message.id] = sent_message.jump_url
+            progress.urls[message.id] = sent_message.jump_url
+        else:
+            progress.failed += 1
 
     await asyncio.sleep(interval)
 
@@ -128,19 +129,20 @@ async def transport_messages(
     destination: Thread | TextChannel,
     *,
     exclude_last: bool = True,
-) -> None:
+) -> CopyProgress:
     """移動元の全メッセージを古い順に複製する。"""
-    url_map: dict[int, str] = {}
+    progress = CopyProgress()
     last_id = original.last_message_id if exclude_last else None
     is_first = True
 
     async for message in original.history(limit=None, oldest_first=True):
         if is_first:
-            await _copy_parent_reference(hook, original, destination, message, url_map)
+            await _copy_parent_reference(hook, original, destination, message, progress)
             is_first = False
 
         if message.id != last_id:
-            await send_copy_via_webhook(hook, destination, message, url_map)
+            await send_copy_via_webhook(hook, destination, message, progress)
+    return progress
 
 
 async def _copy_parent_reference(
@@ -148,7 +150,7 @@ async def _copy_parent_reference(
     original: TextChannel | Thread,
     destination: Thread | TextChannel,
     first_message: Message,
-    url_map: dict[int, str],
+    progress: CopyProgress,
 ) -> None:
     """スレッド先頭メッセージが親チャンネルへ返信している場合、その返信先も複製する。"""
     if not isinstance(original, Thread) or not isinstance(original.parent, TextChannel):
@@ -160,7 +162,7 @@ async def _copy_parent_reference(
         referenced = await original.parent.fetch_message(first_message.reference.message_id)
     except discord.HTTPException:
         return
-    await send_copy_via_webhook(hook, destination, referenced, url_map)
+    await send_copy_via_webhook(hook, destination, referenced, progress)
 
 
 async def transport_messages_in_specified_period(
@@ -169,14 +171,15 @@ async def transport_messages_in_specified_period(
     destination: Thread | TextChannel,
     start: Message,
     last: Message,
-) -> None:
+) -> CopyProgress:
     """指定された先頭・末尾メッセージを含む期間を古い順に複製する。"""
-    url_map: dict[int, str] = {}
+    progress = CopyProgress()
     after = discord.Object(id=start.id - 1)
     before = discord.Object(id=last.id + 1)
 
     async for message in original.history(limit=None, oldest_first=True, after=after, before=before):
-        await send_copy_via_webhook(hook, destination, message, url_map)
+        await send_copy_via_webhook(hook, destination, message, progress)
+    return progress
 
 
 class Moving(commands.Cog):
@@ -204,9 +207,10 @@ class Moving(commands.Cog):
         hook = await fetch_webhook(destination, name=WEBHOOK_NAME)
         source_name = "チャンネル" if isinstance(original, TextChannel) else "スレッド"
         await destination.send(f"{source_name} {original.mention} を複製します…")
-        await transport_messages(hook, original, destination)
-        await destination.send(f"{source_name} {original.mention} を正常に複製しました 👌")
-        await interaction.followup.send("お引越し終了! うまくできたかな…?")
+        progress = await transport_messages(hook, original, destination)
+        summary = progress.summary()
+        await destination.send(f"{source_name} {original.mention} の{summary}")
+        await interaction.followup.send(summary)
 
     @copy.command(name="all", description="現在の全履歴を移動先へコピーします。")
     @app_commands.describe(destination="移動先のチャンネルまたはスレッド")
@@ -216,9 +220,10 @@ class Moving(commands.Cog):
         hook = await fetch_webhook(destination, name=WEBHOOK_NAME)
         source_name = "チャンネル" if isinstance(original, TextChannel) else "スレッド"
         await destination.send(f"{source_name} {original.mention} のメッセージを追加します…")
-        await transport_messages(hook, original, destination)
-        await destination.send(f"{source_name} {original.mention} のメッセージを正常に追加しました 👌")
-        await interaction.followup.send("追記終了! うまくできたかな…?")
+        progress = await transport_messages(hook, original, destination)
+        summary = progress.summary()
+        await destination.send(f"{source_name} {original.mention} の{summary}")
+        await interaction.followup.send(summary)
 
     @copy.command(name="range", description="指定範囲のメッセージを移動先へコピーします。")
     @app_commands.describe(
@@ -244,9 +249,10 @@ class Moving(commands.Cog):
         hook = await fetch_webhook(destination, name=WEBHOOK_NAME)
         source_name = "チャンネル" if isinstance(original, TextChannel) else "スレッド"
         await destination.send(f"{source_name} {original.mention} のメッセージの指定部分を追加します…")
-        await transport_messages_in_specified_period(hook, original, destination, start, last)
-        await destination.send(f"{source_name} {original.mention} のメッセージの指定部分を正常に追加しました 👌")
-        await interaction.followup.send("追記終了! うまくできたかな…?")
+        progress = await transport_messages_in_specified_period(hook, original, destination, start, last)
+        summary = progress.summary()
+        await destination.send(f"{source_name} {original.mention} の{summary}")
+        await interaction.followup.send(summary)
 
     @staticmethod
     async def _fetch_boundary_message(channel: TextChannel | Thread, url: str) -> Message:
