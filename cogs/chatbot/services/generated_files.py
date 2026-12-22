@@ -2,7 +2,7 @@ import re
 from logging import getLogger
 from pathlib import PurePosixPath
 
-from agents import RunResult
+from agents import RunResultStreaming
 from openai import AsyncOpenAI
 from openai.types.responses.response_output_text import AnnotationContainerFileCitation
 
@@ -41,7 +41,7 @@ async def _download(client: AsyncOpenAI, citation: AnnotationContainerFileCitati
 
 
 async def collect_reply_files(
-    client: AsyncOpenAI, result: RunResult, images: list[GeneratedFile], limit: int
+    client: AsyncOpenAI, result: RunResultStreaming, images: list[GeneratedFile], limit: int
 ) -> tuple[str, list[GeneratedFile]]:
     """最終回答に引用された生成物だけを既存の画像と一緒に返します。
 

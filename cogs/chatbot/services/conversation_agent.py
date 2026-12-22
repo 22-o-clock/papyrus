@@ -1,17 +1,20 @@
 import json
-from typing import Any
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
+from typing import Any, cast
 
 import discord
 from agents import CodeInterpreterTool, FunctionTool, OpenAIResponsesModel, Tool, WebSearchTool
-from agents.items import ModelResponse
 from agents.tool import ToolOutputFileContent, ToolOutputImage, ToolOutputText
 from agents.tool_context import ToolContext
 from openai import AsyncOpenAI
+from openai.types.responses import Response, ResponseCompletedEvent, ResponseStreamEvent
 
 from cogs.chatbot.models.reply_conversation import ReplyConversation
-from cogs.chatbot.observability import observe_chatbot_api_call
+from cogs.chatbot.observability import log_chatbot_api_call, record_chatbot_api_result
 from cogs.chatbot.services.conversation_tools import FUNCTION_TOOLS, ConversationTools
 from cogs.chatbot.services.image_generation import ImageGeneration
+from core.tools.reply_progress import ReplyProgress
 
 COMPACT_THRESHOLD = 30_000
 
@@ -19,20 +22,31 @@ COMPACT_THRESHOLD = 30_000
 class ObservedResponsesModel(OpenAIResponsesModel):
     """SDK経由の各API呼び出しを既存の日次利用量集計へ記録します。"""
 
-    def __init__(self, state: ReplyConversation, client: AsyncOpenAI) -> None:
+    def __init__(self, state: ReplyConversation, client: AsyncOpenAI, progress: ReplyProgress) -> None:
         """会話状態とAPIクライアントを設定します。"""
         super().__init__(model=state.model, openai_client=client)
         self.state = state
+        self.progress = progress
         self.completed_responses = 0
 
-    async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:  # noqa: ANN401 - SDKの呼び出し引数をそのまま転送。
-        """生成を計測し、組み込みツールは結果を除いた呼び出し情報だけ保存します。"""
-        response = await observe_chatbot_api_call(
-            "reply_generation",
-            self.state.model,
-            super().get_response(*args, **kwargs),
-            custom_profile=(self.state.profile or {}).get("name"),
-        )
+    async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[ResponseStreamEvent]:  # noqa: ANN401
+        """ツールの進捗を反映し、ストリームごとに完了応答の利用量を一度だけ記録します。"""
+        log_chatbot_api_call("reply_generation", self.state.model, custom_profile=(self.state.profile or {}).get("name"))
+        completed = None
+        try:
+            events = cast("AsyncGenerator[ResponseStreamEvent]", super().stream_response(*args, **kwargs))
+            async with aclosing(events) as stream:
+                async for event in stream:
+                    self.progress.update(event)
+                    if isinstance(event, ResponseCompletedEvent):
+                        completed = event.response
+                        self._remember_calls(completed)
+                    yield event
+        finally:
+            await record_chatbot_api_result("reply_generation", self.state.model, completed)
+
+    def _remember_calls(self, response: Response) -> None:
+        """組み込みツールは検索結果を除いた呼び出し情報だけ保存します。"""
         self.completed_responses += 1
         for item in response.output:
             if item.type.endswith("_call") and item.type != "function_call":
@@ -40,7 +54,6 @@ class ObservedResponsesModel(OpenAIResponsesModel):
                 self.state.calls.append(
                     {"type": item.type, "id": item.id, "action": record.get("action"), "status": record.get("status")}
                 )
-        return response
 
 
 def build_agent_tools(

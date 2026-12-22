@@ -1,6 +1,7 @@
 import datetime
 import json
 import unittest
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -9,7 +10,14 @@ import discord
 import httpx2
 from agents import FunctionTool
 from openai import AsyncOpenAI, NotFoundError
-from openai.types.responses import Response, ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseFunctionToolCall,
+    ResponseFunctionWebSearch,
+    ResponseOutputMessage,
+    ResponseOutputText,
+)
 from openai.types.responses.response_output_text import AnnotationContainerFileCitation
 
 from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, ReplyConversation
@@ -60,6 +68,20 @@ def citation(file_id: str, filename: str) -> AnnotationContainerFileCitation:
     )
 
 
+class ResponsesMock(AsyncMock):
+    """SDKのストリーム要求には完了イベント、通常要求には従来どおり応答を返します。"""
+
+    async def _execute_mock_call(self, *args: object, **kwargs: object) -> object:
+        response = await super()._execute_mock_call(*args, **kwargs)
+        if not kwargs.get("stream"):
+            return response
+
+        async def events() -> AsyncIterator[ResponseCompletedEvent]:
+            yield ResponseCompletedEvent(type="response.completed", response=response, sequence_number=0)
+
+        return events()
+
+
 class MemoryRepository:
     def __init__(self) -> None:
         self.messages: dict[int, ConversationMessage] = {}
@@ -85,7 +107,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.repository = MemoryRepository()
         self.responses = SimpleNamespace(
-            create=AsyncMock(),
+            create=ResponsesMock(),
             input_tokens=SimpleNamespace(count=AsyncMock(return_value=SimpleNamespace(input_tokens=100))),
         )
         self.client = SimpleNamespace(responses=self.responses)
@@ -482,6 +504,64 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         ensure("上限" in text and "取得できません" in text and "対応していない" in text)
         ensure([f.filename for f in sent.kwargs["files"]] == ["data.xlsx", "data-2.xlsx"])
         ensure("PRIVATE FILE" not in self.repository.turns[4].model_dump_json())
+
+    async def test_sdk_searches_existing_images_and_reports_usage(self) -> None:
+        """画像検索結果の掲載元、表示件数、利用量、次の返信の継続点を検証します。"""
+        self.repository.messages[3] = message(3)
+        call = ResponseFunctionToolCall(
+            id="fc_search",
+            type="function_call",
+            call_id="call_search",
+            name="search_web_images",
+            arguments='{"query":"東京タワー"}',
+        )
+        photo = {
+            "type": "image_result",
+            "image_url": "https://example.org/a.jpg",
+            "source_website_url": "https://example.org/page",
+            "caption": "東京タワー",
+        }
+        search = ResponseFunctionWebSearch.model_validate(
+            {
+                "id": "ws_test",
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "search", "query": "東京タワー"},
+                "results": [
+                    {**photo, "source_website_url": None},
+                    {**photo, "source_website_url": "javascript:alert(0)"},
+                    {**photo, "image_url": "file:///local.png"},
+                    photo,
+                    photo,
+                    {**photo, "image_url": None, "thumbnail_url": "https://example.org/b.jpg"},
+                    {**photo, "image_url": "https://example.org/c.jpg"},
+                    {**photo, "image_url": "https://example.org/d.jpg"},
+                ],
+            }
+        )
+        self.responses.create.side_effect = [
+            Response.model_construct(id="resp_call", usage=None, output=[call]),
+            Response.model_construct(id="resp_search", usage=None, output=[search]),
+            answer(),
+        ]
+        self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4))
+        self.tools.snapshot.return_value = message(4, 3, assistant=True)
+        with patch("cogs.chatbot.observability._record_increment", new=AsyncMock()) as usage:
+            await self.engine.respond(self.incoming, self.tools, None)
+        self.incoming.reply.assert_awaited_once()
+        embeds = self.incoming.reply.await_args_list[0].kwargs["embeds"]
+        ensure([embed.image.url for embed in embeds] == [f"https://example.org/{c}.jpg" for c in "abc"])
+        ensure(all(embed.url == photo["source_website_url"] for embed in embeds))
+        search_request = self.responses.create.await_args_list[1].kwargs
+        ensure(search_request["input"] == "東京タワー" and search_request["store"] is False)
+        ensure(search_request["include"] == ["web_search_call.results"])
+        ensure(search_request["tools"][0]["image_settings"]["max_results"] == len(embeds))
+        increments = [item.args[0] for item in usage.await_args_list]
+        ensure([item.operation for item in increments] == ["reply_generation", "web_image_search", "reply_generation"])
+        ensure([item.web_search_calls for item in increments] == [0, 1, 0])
+        turn = self.repository.turns[4]
+        ensure(turn.response_id == "resp_new")
+        ensure(turn.calls == [{"name": "search_web_images", "status": "completed", "requested_by_message_id": "3"}])
 
     async def test_sdk_generates_and_delivers_image_with_conversation_state(self) -> None:
         """実際のRunnerから画像生成を呼び、画像返信を継続点として保存します。"""

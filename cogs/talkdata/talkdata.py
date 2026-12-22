@@ -33,6 +33,7 @@ from core.exception import MissingRequiredRoleError
 from core.runtime_environment import get_runtime_environment
 from core.tools.discord_markdown import DISCORD_CONTENT_LIMIT, CannotSplitError, discord_length, split_discord_text
 from core.tools.replies import UNAVAILABLE_REPLY_PREFIX, format_reply_prefix
+from core.tools.reply_progress import is_progress_message
 
 logger = getLogger(__name__)
 JST = timezone(timedelta(hours=9))
@@ -67,6 +68,8 @@ async def _latest_message(session: AsyncSession, message_id: int) -> DiscordMess
 
 async def insert_message(session: AsyncSession, message: Message) -> None:
     """メッセージの現在状態を、編集履歴を保持したまま保存する。"""
+    if is_progress_message(message) and message.guild and message.guild.me == message.author:
+        return
     channel = _require_message_channel(message.channel)
     previous = await _latest_message(session, message.id)
     if previous is not None and message.content == previous.content:

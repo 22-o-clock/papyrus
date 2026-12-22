@@ -4,10 +4,11 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock
 
 from cogs.talkdata.database import TALKDATA_SCHEMA, TALKDATA_TEST_SCHEMA, MessageLog, TalkDataNotFoundError, get_talkdata_schema
-from cogs.talkdata.talkdata import DELETED_STATUS, TalkData, _send_history, format_upsert_result
+from cogs.talkdata.talkdata import DELETED_STATUS, TalkData, _send_history, format_upsert_result, insert_message
 from core.runtime_environment import BotEnvironment
 from core.tools.discord_markdown import DISCORD_CONTENT_LIMIT, discord_length
 from core.tools.replies import UNAVAILABLE_REPLY_PREFIX
+from core.tools.reply_progress import PREPARING
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -15,6 +16,14 @@ if TYPE_CHECKING:
 
 class HistoryTest(unittest.IsolatedAsyncioTestCase):
     """保存した本文を改変せず履歴を表示できることを検証する。"""
+
+    async def test_skip_transient_reply(self) -> None:
+        """Papyrus自身の回答準備中の投稿を編集履歴に含めません。"""
+        progress = Mock(content=PREPARING)
+        progress.author = progress.guild.me
+        await insert_message(self.session, progress)
+        self.session.scalar.assert_not_awaited()
+        self.session.execute.assert_not_awaited()
 
     def setUp(self) -> None:
         self.cog = object.__new__(TalkData)

@@ -8,6 +8,7 @@ from discord import Message
 
 from cogs.chatbot.constants import DISCORD_RESPONSE_CHUNK_LENGTH
 from core.tools.discord_markdown import CannotSplitError, format_discord_messages
+from core.tools.reply_progress import ReplyProgress
 
 logger = getLogger(__name__)
 
@@ -62,7 +63,12 @@ async def send_split_response(channel: discord.abc.Messageable, content: str) ->
 
 
 async def reply_with_split_response(
-    target: discord.PartialMessage | Message, content: str, *, files: Sequence[discord.File] = ()
+    target: discord.PartialMessage | Message,
+    content: str,
+    *,
+    files: Sequence[discord.File] = (),
+    embeds: Sequence[discord.Embed] = (),
+    progress: ReplyProgress | None = None,
 ) -> list[Message]:
     """本文と添付をまとめ、上限を超えた分だけ連続返信します。
 
@@ -70,37 +76,78 @@ async def reply_with_split_response(
         target: 最初の返信先。
         content: 送信する本文。
         files: 添付ファイル。送信後のクローズは呼び出し側が行います。
+        embeds: 最初の返信に表示する画像検索結果。
+        progress: 表示済みの進捗があれば最初の返信として使います。
 
     Returns:
         送信したメッセージを順番に返します。
 
     """
     with _prepare_text(content) as (chunks, extra_files):
-        return await _reply_batches(target, chunks, [*extra_files, *files])
+        return await _reply_batches(target, chunks, [*extra_files, *files], embeds, progress)
 
 
 async def _reply_batches(
-    target: discord.PartialMessage | Message, chunks: list[str], files: Sequence[discord.File]
+    target: discord.PartialMessage | Message,
+    chunks: list[str],
+    files: Sequence[discord.File],
+    embeds: Sequence[discord.Embed],
+    progress: ReplyProgress | None,
 ) -> list[Message]:
     """整形済みの本文と添付を順番に送信します。"""
     file_batches = _file_batches(files)
     reply_target = target
     sent_messages: list[Message] = []
-    for index in range(max(len(chunks), len(file_batches))):
+    index = 0
+    while index < max(len(chunks), len(file_batches), int(bool(embeds))):
         chunk = chunks[index] if index < len(chunks) else None
-        attachments = file_batches[index] if index < len(file_batches) else []
-        try:
-            reply_target = await reply_target.reply(
-                chunk, files=attachments, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none()
-            )
-        except discord.HTTPException as exc:
-            if not attachments or exc.status not in {400, 403, 413}:
-                raise
-            notice = "Discordに添付を送信できませんでした。ファイルの形式・容量と添付権限を確認してください。"
-            reply_target = await reply_target.reply(
-                f"{chunk}\n{notice}" if chunk else notice,
-                suppress_embeds=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        attachments: list[discord.File] | None = file_batches[index] if index < len(file_batches) else []
+        cards = embeds if index == 0 else ()
+        first = progress.message if progress and index == 0 else None
+        while True:
+            try:
+                reply_target = await _send_part(reply_target, first, chunk, attachments, cards)
+                break
+            except discord.HTTPException as exc:
+                if not (attachments or cards) or exc.status not in {400, 403, 413}:
+                    raise
+                if cards:
+                    # Embedだけが拒否された場合は通常の添付を維持し、掲載元をリンクで届ける。
+                    notice = "画像を表示できませんでした。掲載元は次のとおりです。"
+                    chunks.extend(split_discord_response("\n".join(f"<{card.url}>" for card in cards)))
+                    cards = ()
+                    for file in attachments or ():
+                        file.reset()
+                else:
+                    notice = "Discordに添付を送信できませんでした。ファイルの形式・容量と添付権限を確認してください。"
+                    attachments = None
+                chunk = f"{chunk}\n{notice}" if chunk else notice
+        if progress is not None:
+            progress.message = None
         sent_messages.append(reply_target)
+        index += 1
     return sent_messages
+
+
+async def _send_part(
+    target: discord.PartialMessage | Message,
+    first: Message | None,
+    content: str | None,
+    files: Sequence[discord.File] | None,
+    embeds: Sequence[discord.Embed],
+) -> Message:
+    """先頭は進捗を更新し、続きと進捗がない場合は通常の返信を送信します。"""
+    mentions = discord.AllowedMentions.none()
+    if first is not None:
+        try:
+            return await first.edit(
+                content=content, attachments=files or [], embeds=embeds, suppress=not embeds, allowed_mentions=mentions
+            )
+        except discord.NotFound:
+            for file in files or ():
+                file.reset()
+    if files is None:
+        return await target.reply(content, suppress_embeds=True, allowed_mentions=mentions)
+    if embeds:
+        return await target.reply(content, files=files, embeds=embeds, allowed_mentions=mentions)
+    return await target.reply(content, files=files, suppress_embeds=True, allowed_mentions=mentions)
