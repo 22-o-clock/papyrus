@@ -333,7 +333,7 @@ class ConversationUseCases:
             message.guild,
             self.short_term_message_repository,
             self.long_term_memory_repository,
-            bot_user.id,
+            self.bot,
             self.member_alias_repository,
         )
         try:

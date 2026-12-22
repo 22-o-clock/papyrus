@@ -10,6 +10,7 @@ from cogs.chatbot.models.reply_conversation import ConversationAttachment, Conve
 from cogs.chatbot.repositories.member_alias import ChatbotMemberAliasRepository
 from cogs.chatbot.repositories.memory_document import ChatbotMemoryDocumentRepository
 from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessageRepository
+from cogs.chatbot.services.member_profile import PROFILE_IMAGES, member_profile
 
 MESSAGE_LIMIT = 50
 SEARCH_QUERY_LIMIT = 1024
@@ -85,6 +86,18 @@ FUNCTION_TOOLS = [
     ),
     function("list_members", "このサーバーのメンバー一覧と、各メンバーを一意に識別できる登録済みの別名を取得します。", {}),
     function(
+        "get_member",
+        "このサーバーの1人の公開プロフィール、ロール、参加日、アイコン、バナーなどを取得します。",
+        {
+            "user_id": ID,
+            "image": {
+                "type": ["string", "null"],
+                "enum": [*PROFILE_IMAGES, None],
+                "description": "サーバー表示はdisplay_、共通画像はglobal_、情報のみならnull。",
+            },
+        },
+    ),
+    function(
         "get_memory",
         "指定人物、ボット自身、サーバー共有の長期記憶を取得します。",
         {
@@ -127,15 +140,16 @@ class ConversationTools:
         guild: discord.Guild,
         messages: ChatbotShortTermMessageRepository,
         memory: ChatbotMemoryDocumentRepository,
-        bot_id: int,
+        client: discord.Client,
         aliases: ChatbotMemberAliasRepository,
     ) -> None:
         """対象サーバー、投稿・記憶の保存先、応答するBotを設定します。"""
         self.guild = guild
         self.messages = messages
         self.memory = memory
-        self.bot_id = bot_id
+        self.bot_id = client.user.id if client.user else None
         self.aliases = aliases
+        self.client = client
         self.bot_name = guild.me.display_name if guild.me else "Papyrus"
 
     async def channel(self, channel_id: int) -> discord.TextChannel | discord.Thread | discord.VoiceChannel:
@@ -247,6 +261,8 @@ class ConversationTools:
             raise TypeError(error_message)
         if name == "list_members":
             return await self._members()
+        if name == "get_member":
+            return await member_profile(self.guild, self.client, int(args["user_id"]), args.get("image"))
         handlers = {
             "get_memory": self._memory,
             "get_messages": self._messages,

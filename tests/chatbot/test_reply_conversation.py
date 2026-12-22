@@ -112,7 +112,9 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         member_iterator.__aiter__.return_value = members
         guild = SimpleNamespace(me=None, fetch_members=Mock(return_value=member_iterator))
         aliases = SimpleNamespace(get_active_aliases=AsyncMock(return_value={"たろ": 30, "たー": 30, "別の人": 99}))
-        tools = ConversationTools(cast("Any", guild), cast("Any", None), cast("Any", None), 20, cast("Any", aliases))
+        tools = ConversationTools(
+            cast("Any", guild), cast("Any", None), cast("Any", None), Mock(user=SimpleNamespace(id=20)), cast("Any", aliases)
+        )
         result = json.loads(str(await tools.execute("list_members", "{}")))
         ensure(
             result
@@ -148,7 +150,9 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             fetch_channels=AsyncMock(return_value=[channel, category, empty_category, uncategorized, hidden]),
             active_threads=AsyncMock(return_value=[active]),
         )
-        tools = ConversationTools(cast("Any", guild), cast("Any", None), cast("Any", None), 99, cast("Any", None))
+        tools = ConversationTools(
+            cast("Any", guild), cast("Any", None), cast("Any", None), Mock(user=SimpleNamespace(id=99)), cast("Any", None)
+        )
         result = json.loads(str(await tools.execute("list_channels", "{}")))
         ensure(
             result
@@ -266,7 +270,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             attachments=[attachment],
             reference=None,
         )
-        tools = ConversationTools(Mock(), self.tools.messages, Mock(), 20, Mock())
+        tools = ConversationTools(Mock(), self.tools.messages, Mock(), Mock(user=SimpleNamespace(id=20)), Mock())
         arguments = '{"channel_id":"10","message_id":"1","attachment_id":"5"}'
         with patch.object(tools, "channel", new=AsyncMock(return_value=channel)) as lookup:
             ensure(await tools.execute("get_attachment", arguments) == [{"type": "input_file", "file_url": "fresh"}])
@@ -557,6 +561,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         self.repository.messages[3] = message(3)
         self.tools.snapshot.return_value = message(4, 3, assistant=True)
         self.tools.execute.return_value = [
+            {"type": "input_text", "text": "プロフィール情報"},
             {"type": "input_image", "image_url": "https://example.com/image.png"},
             {"type": "input_file", "file_url": "https://example.com/file.pdf"},
         ]
@@ -592,6 +597,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         ensure(self.repository.turns[4].response_id == "resp_new")
         ensure(self.repository.turns[4].calls[0]["name"] == "get_attachment")
         ensure("example.com" not in json.dumps(self.repository.turns[4].calls))
+        ensure("プロフィール情報" not in self.repository.turns[4].model_dump_json())
 
 
 if __name__ == "__main__":
