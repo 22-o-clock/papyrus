@@ -6,7 +6,7 @@ from typing import Any
 import discord
 from discord.http import Route
 
-from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage
+from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, FileInputBudget
 from cogs.chatbot.repositories.member_alias import ChatbotMemberAliasRepository
 from cogs.chatbot.repositories.memory_document import ChatbotMemoryDocumentRepository
 from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessageRepository
@@ -109,7 +109,7 @@ FUNCTION_TOOLS = [
     ),
     function(
         "get_attachment",
-        "閲覧可能な任意の投稿の画像・PDF本体を取得します。",
+        "閲覧可能な投稿の画像、PDF、Office文書、CSV、テキスト、ソースコードなどを取得します。",
         {
             "channel_id": ID,
             "message_id": ID,
@@ -192,6 +192,7 @@ class ConversationTools:
                     filename=attachment.filename,
                     url=attachment.url,
                     kind=kind,
+                    size=attachment.size,
                     summary=analysis.summary or "" if analysis else "",
                     important_text=analysis.important_text or "" if analysis else "",
                 )
@@ -231,7 +232,7 @@ class ConversationTools:
             arguments: ツール引数を格納したJSONオブジェクト文字列。
 
         Returns:
-            JSON文字列、または画像・PDFを含むツール出力用コンテンツ。
+            JSON文字列、または対応添付を含むツール出力用コンテンツ。
 
         Raises:
             ValueError: JSON、ツール名、引数の値が不正な場合。
@@ -421,7 +422,7 @@ class ConversationTools:
             args: channel_id、message_id、attachment_idを持つ引数。
 
         Returns:
-            画像・PDFの入力コンテンツ。非対応形式はURLと説明を含むJSON。
+            対応する添付の入力コンテンツ。非対応形式や容量超過の場合は説明を含むJSON。
 
         Raises:
             ValueError: 指定した添付が投稿に存在しない場合。
@@ -434,14 +435,15 @@ class ConversationTools:
         if attachment is None:
             error_message = "添付が削除されたか、指定した投稿に存在しません。"
             raise ValueError(error_message)
-        if attachment.kind == "image":
-            return [{"type": "input_image", "image_url": attachment.url}]
-        if attachment.kind == "pdf":
-            return [{"type": "input_file", "file_url": attachment.url}]
-        return json.dumps(
-            {"filename": attachment.filename, "url": attachment.url, "error": "直接解析できる添付は画像とPDFです。"},
-            ensure_ascii=False,
-        )
+        part = attachment.input_part(FileInputBudget())
+        if part is None:
+            return json.dumps(
+                {"filename": attachment.filename, "url": attachment.url, "error": "直接解析できないファイル形式です。"},
+                ensure_ascii=False,
+            )
+        if part["type"] == "input_text":
+            return json.dumps({"filename": attachment.filename, "error": part["text"]}, ensure_ascii=False)
+        return [part]
 
     async def _channels(self) -> str:
         """閲覧可能なカテゴリ・チャンネル・スレッドを階層化して返します。

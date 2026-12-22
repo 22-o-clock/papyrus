@@ -73,7 +73,7 @@ def _function_tool(
     name = definition["name"]
 
     async def invoke(_context: ToolContext, arguments: str) -> str | list[ToolOutputImage | ToolOutputFileContent]:
-        """取得失敗はモデルへ返し、画像・PDFはテキスト化せずSDKへ渡します。"""
+        """取得失敗はモデルへ返し、対応する添付はSDKへ直接渡します。"""
         try:
             output = await tools.execute(name, arguments)
             status = "completed"

@@ -1,3 +1,4 @@
+import datetime
 import json
 import unittest
 from types import SimpleNamespace
@@ -7,8 +8,9 @@ from unittest.mock import AsyncMock, Mock, patch
 import discord
 import httpx2
 from agents import FunctionTool
-from openai import NotFoundError
+from openai import AsyncOpenAI, NotFoundError
 from openai.types.responses import Response, ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
+from openai.types.responses.response_output_text import AnnotationContainerFileCitation
 
 from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, ReplyConversation
 from cogs.chatbot.services.conversation_agent import build_agent_tools
@@ -48,6 +50,13 @@ def message(number: int, parent: int | None = None, *, assistant: bool = False) 
         content=f"message {number}",
         parent_id=parent,
         is_assistant=assistant,
+    )
+
+
+def citation(file_id: str, filename: str) -> AnnotationContainerFileCitation:
+    """コード実行結果に付与されるファイル参照を作ります。"""
+    return AnnotationContainerFileCitation(
+        type="container_file_citation", container_id="cntr_test", file_id=file_id, filename=filename, start_index=0, end_index=1
     )
 
 
@@ -212,6 +221,61 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         ensure(parts[2] == {"type": "input_image", "image_url": "https://example.com/photo.png"})
         ensure(incoming.as_input(include_media=False)["content"] == parts[:2])
 
+    def test_document_inputs_and_metadata_only_attachments(self) -> None:
+        """文書とソースを拡張子で判定し、非対応のバイナリや圧縮ファイルは送信しません。"""
+        incoming = message(3)
+        for suffix in ("txt", "MD", "csv", "tsv", "XLSX", "docx", "pptx", "json", "py", "zip", "exe"):
+            with self.subTest(suffix=suffix):
+                incoming.attachments = [
+                    ConversationAttachment(
+                        attachment_id=1, filename=f"data.{suffix}", url="https://example.com/data", kind="file"
+                    )
+                ]
+                content = incoming.as_input(include_media=True)["content"]
+                expected = [] if suffix in {"zip", "exe"} else [{"type": "input_file", "file_url": "https://example.com/data"}]
+                ensure(content[2:] == expected)
+                ensure(incoming.as_input(include_media=False)["content"] == content[:2])
+
+    def test_document_limits_prioritize_current_request_and_apply_to_continuations(self) -> None:
+        """容量超過のファイルは省略し、今回の投稿と以前の投稿の順序を維持します。"""
+        previous, current = message(2), message(3, 2)
+        previous.attachments = [
+            ConversationAttachment(attachment_id=5, filename="a.pdf", kind="pdf", url="old", size=30_000_000)
+        ]
+        current.attachments = [
+            ConversationAttachment(attachment_id=6, filename="b.csv", kind="file", url="large", size=50_000_000),
+            ConversationAttachment(attachment_id=7, filename="c.csv", kind="file", url="new", size=20_000_001),
+        ]
+        state = ReplyConversation(messages=[previous, current])
+        for pending in (None, [previous, current]):
+            parts = state.inputs(3, compact=False, pending=pending)
+            ensure("上限" in parts[0]["content"][2]["text"])
+            ensure("上限" in parts[1]["content"][2]["text"])
+            ensure(parts[1]["content"][3] == {"type": "input_file", "file_url": "new"})
+
+    async def test_attachment_tool_reads_current_document_after_channel_check(self) -> None:
+        """指定投稿の取得時に現在の添付URLを使い、容量超過時にはURLを返しません。"""
+        attachment = SimpleNamespace(id=5, content_type="application/octet-stream", filename="資料.xlsx", url="fresh", size=900)
+        channel = SimpleNamespace(id=10, fetch_message=AsyncMock())
+        channel.fetch_message.return_value = SimpleNamespace(
+            id=1,
+            channel=channel,
+            content="資料",
+            author=SimpleNamespace(id=12, display_name="user"),
+            created_at=datetime.datetime.now(datetime.UTC),
+            attachments=[attachment],
+            reference=None,
+        )
+        tools = ConversationTools(Mock(), self.tools.messages, Mock(), 20, Mock())
+        arguments = '{"channel_id":"10","message_id":"1","attachment_id":"5"}'
+        with patch.object(tools, "channel", new=AsyncMock(return_value=channel)) as lookup:
+            ensure(await tools.execute("get_attachment", arguments) == [{"type": "input_file", "file_url": "fresh"}])
+            lookup.assert_awaited_once_with(10)
+            channel.fetch_message.assert_awaited_once_with(1)
+            attachment.size = 50_000_000
+            result = str(await tools.execute("get_attachment", arguments))
+            ensure("上限" in result and "fresh" not in result)
+
     async def test_typing_stops_when_generation_fails(self) -> None:
         self.repository.messages[3] = message(3)
         self.responses.create.side_effect = ValueError("generation failed")
@@ -371,6 +435,48 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         output = await tool.on_invoke_tool(cast("Any", None), "{}")
         ensure(json.loads(output)["error"] == "not found")
         ensure(state.calls[0]["status"] == "failed")
+
+    async def test_sdk_delivers_only_cited_files_and_keeps_failures_local(self) -> None:
+        """SDKのファイル取得、重複排除、容量超過、取得失敗、履歴保存をまとめて確認します。"""
+        requested = []
+
+        def download(request: httpx2.Request) -> httpx2.Response:
+            requested.append(request.url.path)
+            if "/lost/" in request.url.path:
+                return httpx2.Response(404, json={"error": {"message": "expired"}})
+            return httpx2.Response(200, content=b"X" * 30 if "/big/" in request.url.path else b"PRIVATE FILE")
+
+        self.repository.messages[3] = message(3)
+        self.incoming.guild = SimpleNamespace(filesize_limit=20)
+        self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4))
+        self.tools.snapshot.return_value = message(4, 3, assistant=True)
+        result = answer()
+        part = cast("Any", result.output[0]).content[0]
+        part.text = "資料 [表](sandbox:/mnt/data/data.xlsx) [参考](https://example.com)"
+        part.annotations = [
+            citation("first", "../data.xlsx"),
+            citation("first", "../data.xlsx"),
+            citation("big", "big.pdf"),
+            citation("lost", "lost.csv"),
+            citation("bad", "bad.exe"),
+            citation("second", "data.xlsx"),
+        ]
+        self.responses.create.return_value = result
+        async with AsyncOpenAI(
+            api_key="test", max_retries=0, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(download))
+        ) as client:
+            self.client.containers = client.containers
+            with self.assertLogs("cogs.chatbot.services.generated_files", level="ERROR"):
+                await self.engine.respond(self.incoming, self.tools, None)
+        ensure(requested == [f"/v1/containers/cntr_test/files/{key}/content" for key in ("first", "big", "lost", "second")])
+        sent = self.incoming.reply.await_args
+        if sent is None:
+            self.fail("添付付き返信が送られていません")
+        text = sent.args[0]
+        ensure("sandbox:" not in text and "[参考](https://example.com)" in text)
+        ensure("上限" in text and "取得できません" in text and "対応していない" in text)
+        ensure([f.filename for f in sent.kwargs["files"]] == ["data.xlsx", "data-2.xlsx"])
+        ensure("PRIVATE FILE" not in self.repository.turns[4].model_dump_json())
 
     async def test_sdk_generates_and_delivers_image_with_conversation_state(self) -> None:
         """実際のRunnerから画像生成を呼び、画像返信を継続点として保存します。"""
