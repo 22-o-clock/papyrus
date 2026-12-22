@@ -10,12 +10,15 @@ from agents.tool import ToolOutputFileContent, ToolOutputImage, ToolOutputText
 from agents.tool_context import ToolContext
 from openai import AsyncOpenAI
 from openai.types.responses import Response, ResponseCompletedEvent, ResponseStreamEvent
+from sqlalchemy.exc import SQLAlchemyError
 
 from cogs.chatbot.models.reply_conversation import ReplyConversation
 from cogs.chatbot.observability import log_chatbot_api_call, record_chatbot_api_result
+from cogs.chatbot.services.command_tools import CommandTools
 from cogs.chatbot.services.conversation_tools import FUNCTION_TOOLS, ConversationTools
 from cogs.chatbot.services.image_generation import ImageGeneration
 from cogs.chatbot.services.web_images import WebImages
+from core.exception import ArgumentError
 from core.tools.reply_progress import ReplyProgress
 
 COMPACT_THRESHOLD = 100_000
@@ -59,12 +62,14 @@ class ObservedResponsesModel(OpenAIResponsesModel):
                 )
 
 
-def build_agent_tools(
+def build_agent_tools(  # noqa: PLR0913 - 返信ごとに状態を共有するツール群を受け取る。
     tools: ConversationTools,
     state: ReplyConversation,
     message_id: int,
     images: ImageGeneration | None = None,
     web_images: WebImages | None = None,
+    *,
+    actions: CommandTools | None = None,
 ) -> list[Tool]:
     """既存の取得処理をSDKのツールへ接続します。
 
@@ -74,6 +79,7 @@ def build_agent_tools(
         message_id: 呼び出しの起点となった投稿ID。
         images: 今回の回答に添付する画像の生成処理。
         web_images: 今回の回答で共有する画像検索と選択の状態。
+        actions: 今回の依頼者が会話から使えるコマンド。
 
     Returns:
         Web検索・コード実行と、既存のスキーマを使う関数ツールの一覧。
@@ -91,6 +97,7 @@ def build_agent_tools(
         WebSearchTool(),
         CodeInterpreterTool(tool_config={"type": "code_interpreter", "container": {"type": "auto"}}),
         *[_function_tool(definition, tools, state, message_id) for definition in FUNCTION_TOOLS],
+        *([_function_tool(d, actions, state, message_id) for d in actions.definitions] if actions else []),
     ]
 
 
@@ -107,7 +114,7 @@ def _serialize_image_tool(tool: FunctionTool, lock: asyncio.Lock) -> FunctionToo
 
 
 def _function_tool(
-    definition: dict[str, Any], tools: ConversationTools, state: ReplyConversation, message_id: int
+    definition: dict[str, Any], tools: ConversationTools | CommandTools, state: ReplyConversation, message_id: int
 ) -> FunctionTool:
     """取得結果をSDK形式に変換し、成功・失敗を記録する関数ツールを作ります。"""
     name = definition["name"]
@@ -119,8 +126,13 @@ def _function_tool(
         try:
             output = await tools.execute(name, arguments)
             status = "completed"
-        except (discord.HTTPException, ValueError, KeyError, TypeError) as exc:
+        except (discord.HTTPException, ValueError, KeyError, TypeError, ArgumentError, OverflowError) as exc:
             output = json.dumps({"error": str(exc)}, ensure_ascii=False)
+            status = "failed"
+        except SQLAlchemyError:
+            output = json.dumps(
+                {"error": "DB処理を確認できません。完了を断言せず、一覧での確認を案内してください。"}, ensure_ascii=False
+            )
             status = "failed"
         state.calls.append({"name": name, "arguments": arguments, "status": status, "requested_by_message_id": str(message_id)})
         if isinstance(output, str):

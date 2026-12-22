@@ -85,13 +85,14 @@ async def send_split_response(channel: discord.abc.Messageable, content: str) ->
         return [await channel.send(chunk, suppress_embeds=True) for chunk in chunks]
 
 
-async def reply_with_split_response(
+async def reply_with_split_response(  # noqa: PLR0913 - 返信に付ける添付や操作は独立して指定する。
     target: discord.PartialMessage | Message,
     content: str,
     *,
     files: Sequence[discord.File] = (),
     photos: PhotoDelivery | None = None,
     progress: ReplyProgress | None = None,
+    view: discord.ui.View | None = None,
 ) -> list[Message]:
     """本文と添付をまとめ、上限を超えた分だけ連続返信します。
 
@@ -101,6 +102,7 @@ async def reply_with_split_response(
         files: 添付ファイル。送信後のクローズは呼び出し側が行います。
         photos: 先頭の返信に添付する検索画像と対応する掲載元。
         progress: 表示済みの進捗があれば最初の返信として使います。
+        view: 依頼者限定の操作ボタンを先頭の返信に付けます。
 
     Returns:
         送信したメッセージを順番に返します。
@@ -109,15 +111,17 @@ async def reply_with_split_response(
     with _prepare_text(content) as (chunks, extra_files):
         # 選択時に1投稿分の件数・容量を確認した検索画像を先頭の返信にまとめる。
         batch_files = [*files, *extra_files] if photos else [*extra_files, *files]
-        return await _reply_batches(target, chunks, batch_files, progress, photos)
+        return await _reply_batches(target, chunks, batch_files, progress, photos, view=view)
 
 
-async def _reply_batches(
+async def _reply_batches(  # noqa: PLR0913 - 分割送信時に先頭だけに付ける要素を受け取る。
     target: discord.PartialMessage | Message,
     chunks: list[str],
     files: Sequence[discord.File],
     progress: ReplyProgress | None,
     photos: PhotoDelivery | None,
+    *,
+    view: discord.ui.View | None,
 ) -> list[Message]:
     """整形済みの本文と添付を順番に送信します。"""
     file_batches = _file_batches(files)
@@ -129,7 +133,7 @@ async def _reply_batches(
         attachments = file_batches[index] if index < len(file_batches) else []
         first = progress.message if progress and index == 0 else None
         try:
-            reply_target = await _send_part(reply_target, first, chunk, attachments)
+            reply_target = await _send_part(reply_target, first, chunk, attachments, view if index == 0 else None)
         except discord.HTTPException as exc:
             if not attachments or exc.status not in {400, 403, 413}:
                 raise
@@ -143,7 +147,9 @@ async def _reply_batches(
                 photos = None
                 continue
             notice = "Discordに添付を送信できませんでした。ファイルの形式・容量と添付権限を確認してください。"
-            reply_target = await _send_part(reply_target, first, f"{chunk}\n{notice}" if chunk else notice, None)
+            reply_target = await _send_part(
+                reply_target, first, f"{chunk}\n{notice}" if chunk else notice, None, view if index == 0 else None
+            )
         if index == 0 and photos:
             delivered = [file.filename for file in reply_target.attachments if file.filename in photos.links]
             if delivered != list(photos.links):
@@ -163,15 +169,22 @@ async def _send_part(
     first: Message | None,
     content: str | None,
     files: Sequence[discord.File] | None,
+    view: discord.ui.View | None,
 ) -> Message:
     """先頭は進捗を更新し、続きと進捗がない場合は通常の返信を送信します。"""
     mentions = discord.AllowedMentions.none()
     if first is not None:
         try:
-            return await first.edit(content=content, attachments=files or [], suppress=True, allowed_mentions=mentions)
+            return await first.edit(
+                content=content, attachments=files or [], suppress=True, allowed_mentions=mentions, view=view
+            )
         except discord.NotFound:
             for file in files or ():
                 file.reset()
+    if view is not None:
+        if files is None:
+            return await target.reply(content, suppress_embeds=True, allowed_mentions=mentions, view=view)
+        return await target.reply(content, files=files, suppress_embeds=True, allowed_mentions=mentions, view=view)
     if files is None:
         return await target.reply(content, suppress_embeds=True, allowed_mentions=mentions)
     return await target.reply(content, files=files, suppress_embeds=True, allowed_mentions=mentions)
