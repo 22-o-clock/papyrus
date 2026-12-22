@@ -21,8 +21,8 @@ from cogs.chatbot.services.web_sources import web_url
 
 logger = getLogger(__name__)
 # 1回答で画像検索に使える資源。通常の検索件数と添付枚数はエージェントが決める。
-MAX_SEARCH_ATTEMPTS = 4
-MAX_CANDIDATE_REQUESTS = 20
+MAX_SEARCH_ATTEMPTS = 8
+MAX_CANDIDATE_REQUESTS = 50
 MAX_STORED_BYTES = 64 * 1024 * 1024
 MAX_QUERY_LENGTH = 512
 DOWNLOAD_CONCURRENCY = 3
