@@ -44,9 +44,9 @@ jobs:
         id: auth
         with:
           token_format: 'access_token'
-          project_id: '${{ secrets.PROJECT_ID }}'
-          workload_identity_provider: '${{ secrets.WIF_PROVIDER }}'
-          service_account: '${{ secrets.WIF_SERVICE_ACCOUNT }}'
+          project_id: '${{ vars.PROJECT_ID }}'
+          workload_identity_provider: '${{ vars.WIF_PROVIDER }}'
+          service_account: '${{ vars.WIF_SERVICE_ACCOUNT }}'
 
       - uses: 'docker/login-action@v4'
         id: docker-auth
