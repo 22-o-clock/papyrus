@@ -18,7 +18,7 @@ from cogs.chatbot.services.conversation_agent import COMPACT_THRESHOLD, Observed
 from cogs.chatbot.services.conversation_tools import ConversationTools
 from cogs.chatbot.services.generated_files import collect_reply_files
 from cogs.chatbot.services.image_generation import ImageGeneration
-from cogs.chatbot.services.message_delivery import MAX_REPLY_FILE_BYTES, reply_with_split_response
+from cogs.chatbot.services.message_delivery import MAX_REPLY_FILE_BYTES, PhotoDelivery, reply_with_split_response
 from cogs.chatbot.services.model_selection import resolve_chatbot_model
 from cogs.chatbot.services.web_images import WebImages
 from core.tools.reply_progress import ReplyProgress
@@ -34,7 +34,7 @@ class GeneratedReply:
     id: str | None
     output_text: str
     files: list[GeneratedFile] = field(default_factory=list)
-    embeds: list[discord.Embed] = field(default_factory=list)
+    photos: PhotoDelivery | None = None
 
 
 def is_missing_response(error: BadRequestError | NotFoundError) -> bool:
@@ -179,11 +179,12 @@ class ReplyConversationUseCases:
             f"引用した成果物は1ファイル{limit}バイトまでDiscordへ添付されます。"
             "新しい画像の作成にはgenerate_image、添付の変更にはedit_imageを使用してください。"
             "\n実物の写真や既存の画像をWebから探して見せる依頼にはsearch_web_imagesを使ってください。"
-            "検索結果の画像と掲載元は自動表示されるためMarkdown画像や画像URLは不要です。"
+            "ready_to_attachは画像取得済み・送信前、source_onlyは画像取得不可です。送信完了を断言しないでください。"
+            "写真番号は添付ファイルの番号に合わせてください。掲載元は自動で追記されるためURLの再掲は不要です。"
             "実物の画像が取得できない場合はその旨を明示し、生成画像を代用しないでください。"
         )
         images = ImageGeneration(self.client, limit)
-        web_images = WebImages(self.client)
+        web_images = WebImages(self.client, limit)
         model = ObservedResponsesModel(state, self.client, progress)
         agent = Agent(
             name=tools.bot_name,
@@ -204,9 +205,16 @@ class ReplyConversationUseCases:
                 raise
             inputs = await self.rebuild(state, message.id, tools)
             result = await self._run(agent, inputs, None)
-        text, files = await collect_reply_files(self.client, result, images.images, limit)
-        response = GeneratedReply(result.last_response_id, text, files, web_images.embeds)
-        if not response.output_text and not response.files and not response.embeds:
+        text, files = await collect_reply_files(self.client, result, [*web_images.files, *images.images], limit)
+        response = GeneratedReply(
+            result.last_response_id,
+            "\n".join(filter(None, [text, web_images.sources])),
+            files,
+            PhotoDelivery(tuple(photo.filename for photo in web_images.files), web_images.sources)
+            if web_images.files
+            else None,
+        )
+        if not response.output_text and not response.files:
             error_message = "モデルから回答本文が返りませんでした。"
             raise ValueError(error_message)
         return state, response
@@ -236,11 +244,18 @@ class ReplyConversationUseCases:
         attachments = [discord.File(io.BytesIO(file.content), filename=file.filename) for file in response.files]
         try:
             sent = await reply_with_split_response(
-                message, response.output_text, files=attachments, embeds=response.embeds, progress=progress
+                message,
+                response.output_text,
+                files=attachments,
+                progress=progress,
+                photos=response.photos,
             )
         finally:
             for attachment in attachments:
                 attachment.close()
+        if response.photos and response.photos.failed:
+            # 未送信の画像を前提とした応答IDは引き継がず、実際に届いた履歴から再開する。
+            response.id = None
         for reply in sent:
             snapshot = await tools.snapshot(reply)
             await self.repository.save_message(snapshot)

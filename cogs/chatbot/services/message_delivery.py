@@ -1,6 +1,7 @@
 import io
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from logging import getLogger
 
 import discord
@@ -15,6 +16,22 @@ logger = getLogger(__name__)
 # Discordの25 MiBのリクエスト上限から本文とmultipartヘッダーの分を確保する。
 MAX_REPLY_FILE_BYTES = 25 * 1024 * 1024 - 64 * 1024
 MAX_REPLY_FILES = 10
+
+
+@dataclass
+class PhotoDelivery:
+    """添付予定の検索画像をDiscordの応答と照合し、送信漏れを呼び出し元へ伝えます。"""
+
+    names: tuple[str, ...]
+    sources: str
+    failed: bool = False
+
+    def failure_chunks(self, missing: tuple[str, ...]) -> list[str]:
+        """届かなかった写真番号を示し、掲載元のリンクを残します。"""
+        self.failed = True
+        logger.warning("Discord did not accept web photos (count=%d)", len(missing))
+        numbers = "、".join(f"写真{i}" for i, name in enumerate(self.names, 1) if name in missing)
+        return split_discord_response(f"{numbers}をDiscordに添付できませんでした。\n{self.sources}")
 
 
 def _file_batches(files: Sequence[discord.File]) -> list[list[discord.File]]:
@@ -67,7 +84,7 @@ async def reply_with_split_response(
     content: str,
     *,
     files: Sequence[discord.File] = (),
-    embeds: Sequence[discord.Embed] = (),
+    photos: PhotoDelivery | None = None,
     progress: ReplyProgress | None = None,
 ) -> list[Message]:
     """本文と添付をまとめ、上限を超えた分だけ連続返信します。
@@ -76,7 +93,7 @@ async def reply_with_split_response(
         target: 最初の返信先。
         content: 送信する本文。
         files: 添付ファイル。送信後のクローズは呼び出し側が行います。
-        embeds: 最初の返信に表示する画像検索結果。
+        photos: 先頭の返信に添付する検索画像と、不達時に残す掲載元。
         progress: 表示済みの進捗があれば最初の返信として使います。
 
     Returns:
@@ -84,44 +101,51 @@ async def reply_with_split_response(
 
     """
     with _prepare_text(content) as (chunks, extra_files):
-        return await _reply_batches(target, chunks, [*extra_files, *files], embeds, progress)
+        # 検索画像は最大3件、各8 MiB以下で必ず先頭の送信に収める。
+        batch_files = [*files, *extra_files] if photos else [*extra_files, *files]
+        return await _reply_batches(target, chunks, batch_files, progress, photos)
 
 
 async def _reply_batches(
     target: discord.PartialMessage | Message,
     chunks: list[str],
     files: Sequence[discord.File],
-    embeds: Sequence[discord.Embed],
     progress: ReplyProgress | None,
+    photos: PhotoDelivery | None,
 ) -> list[Message]:
     """整形済みの本文と添付を順番に送信します。"""
     file_batches = _file_batches(files)
     reply_target = target
     sent_messages: list[Message] = []
     index = 0
-    while index < max(len(chunks), len(file_batches), int(bool(embeds))):
+    while index < max(len(chunks), len(file_batches)):
         chunk = chunks[index] if index < len(chunks) else None
-        attachments: list[discord.File] | None = file_batches[index] if index < len(file_batches) else []
-        cards = embeds if index == 0 else ()
+        attachments = file_batches[index] if index < len(file_batches) else []
         first = progress.message if progress and index == 0 else None
-        while True:
-            try:
-                reply_target = await _send_part(reply_target, first, chunk, attachments, cards)
-                break
-            except discord.HTTPException as exc:
-                if not (attachments or cards) or exc.status not in {400, 403, 413}:
-                    raise
-                if cards:
-                    # Embedだけが拒否された場合は通常の添付を維持し、掲載元をリンクで届ける。
-                    notice = "画像を表示できませんでした。掲載元は次のとおりです。"
-                    chunks.extend(split_discord_response("\n".join(f"<{card.url}>" for card in cards)))
-                    cards = ()
-                    for file in attachments or ():
-                        file.reset()
-                else:
-                    notice = "Discordに添付を送信できませんでした。ファイルの形式・容量と添付権限を確認してください。"
-                    attachments = None
-                chunk = f"{chunk}\n{notice}" if chunk else notice
+        try:
+            reply_target = await _send_part(reply_target, first, chunk, attachments)
+        except discord.HTTPException as exc:
+            if not attachments or exc.status not in {400, 403, 413}:
+                raise
+            if index == 0 and photos:
+                # 写真が受理されなかったときは送信前の回答を使わず、掲載元と失敗を伝える。
+                chunks = photos.failure_chunks(photos.names)
+                remaining = [f for f in attachments if f.filename not in photos.names]
+                for file in remaining:
+                    file.reset()
+                file_batches[0] = remaining
+                photos = None
+                continue
+            notice = "Discordに添付を送信できませんでした。ファイルの形式・容量と添付権限を確認してください。"
+            reply_target = await _send_part(reply_target, first, f"{chunk}\n{notice}" if chunk else notice, None)
+        if index == 0 and photos:
+            delivered = {file.filename for file in reply_target.attachments}
+            missing = tuple(name for name in photos.names if name not in delivered)
+            if missing:
+                chunks = photos.failure_chunks(missing)
+                reply_target = await reply_target.edit(
+                    content=chunks[0], suppress=True, allowed_mentions=discord.AllowedMentions.none()
+                )
         if progress is not None:
             progress.message = None
         sent_messages.append(reply_target)
@@ -134,20 +158,15 @@ async def _send_part(
     first: Message | None,
     content: str | None,
     files: Sequence[discord.File] | None,
-    embeds: Sequence[discord.Embed],
 ) -> Message:
     """先頭は進捗を更新し、続きと進捗がない場合は通常の返信を送信します。"""
     mentions = discord.AllowedMentions.none()
     if first is not None:
         try:
-            return await first.edit(
-                content=content, attachments=files or [], embeds=embeds, suppress=not embeds, allowed_mentions=mentions
-            )
+            return await first.edit(content=content, attachments=files or [], suppress=True, allowed_mentions=mentions)
         except discord.NotFound:
             for file in files or ():
                 file.reset()
     if files is None:
         return await target.reply(content, suppress_embeds=True, allowed_mentions=mentions)
-    if embeds:
-        return await target.reply(content, files=files, embeds=embeds, allowed_mentions=mentions)
     return await target.reply(content, files=files, suppress_embeds=True, allowed_mentions=mentions)

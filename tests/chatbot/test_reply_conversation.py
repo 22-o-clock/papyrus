@@ -552,18 +552,31 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             Response.model_construct(id="resp_search", usage=None, output=[search]),
             answer(),
         ]
-        self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4))
+        names = ["web-photo-1.jpg", "web-photo-2.jpg"]
+        uploaded = [SimpleNamespace(filename=name) for name in names]
+        self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4, attachments=uploaded))
         self.tools.snapshot.return_value = message(4, 3, assistant=True)
-        with patch("cogs.chatbot.observability._record_increment", new=AsyncMock()) as usage:
+
+        async def fetch(urls: tuple[str, ...], _limit: int) -> tuple[bytes, str, str] | None:
+            return None if urls[0].endswith("c.jpg") else (b"photo", "jpg", urls[0])
+
+        with (
+            patch("cogs.chatbot.observability._record_increment", new=AsyncMock()) as usage,
+            patch("cogs.chatbot.services.web_images.fetch_image", side_effect=fetch) as download,
+        ):
             await self.engine.respond(self.incoming, self.tools, None)
         self.incoming.reply.assert_awaited_once()
-        embeds = self.incoming.reply.await_args_list[0].kwargs["embeds"]
-        ensure([embed.image.url for embed in embeds] == [f"https://example.org/{c}.jpg" for c in "abc"])
-        ensure(all(embed.url == photo["source_website_url"] for embed in embeds))
+        call_args = self.incoming.reply.await_args_list[0]
+        ensure([f.filename for f in call_args.kwargs["files"]] == names)
+        ensure(call_args.kwargs["suppress_embeds"] and "embeds" not in call_args.kwargs)
+        ensure("画像取得不可" in call_args.args[0] and "サムネイル" in call_args.args[0])
+        ensure(photo["source_website_url"] in call_args.args[0])
+        tool_output = str(self.responses.create.await_args_list[2].kwargs["input"])
+        ensure("source_only" in tool_output and "ready_to_attach" in tool_output and "displayed_images" not in tool_output)
         search_request = self.responses.create.await_args_list[1].kwargs
         ensure(search_request["input"] == "東京タワー" and search_request["store"] is False)
         ensure(search_request["include"] == ["web_search_call.results"])
-        ensure(search_request["tools"][0]["image_settings"]["max_results"] == len(embeds))
+        ensure(search_request["tools"][0]["image_settings"]["max_results"] == download.await_count)
         increments = [item.args[0] for item in usage.await_args_list]
         ensure([item.operation for item in increments] == ["reply_generation", "web_image_search", "reply_generation"])
         ensure([item.web_search_calls for item in increments] == [0, 1, 0])

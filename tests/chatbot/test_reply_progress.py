@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
-from cogs.chatbot.services.message_delivery import reply_with_split_response
+from cogs.chatbot.services.message_delivery import PhotoDelivery, reply_with_split_response
 from core.tools.reply_progress import SEARCHING, WRITING, ReplyProgress, is_progress_message
 
 
@@ -55,9 +55,12 @@ class ReplyProgressTest(IsolatedAsyncioTestCase):
         if post_call.args != (SEARCHING,) or post_call.kwargs["allowed_mentions"].to_dict()["parse"]:
             self.fail("検索中の表示またはメンションの制限が不正です")
         self.status.edit.assert_awaited_once_with(content=WRITING)
-        cards = [discord.Embed(title="掲載元", url="https://example.org/")]
-        result = await reply_with_split_response(self.target, "回答", embeds=cards, progress=self.progress)
-        if result != [self.status] or self.status.edit.await_args.kwargs["embeds"] != cards or self.progress.message:
+        photo = discord.File(io.BytesIO(b"data"), filename="photo.jpg")
+        try:
+            result = await reply_with_split_response(self.target, "回答", files=[photo], progress=self.progress)
+        finally:
+            photo.close()
+        if result != [self.status] or self.status.edit.await_args.kwargs["attachments"] != [photo] or self.progress.message:
             self.fail("進捗が画像付きの回答に置き換わりませんでした")
         self.target.reply.assert_awaited_once()
 
@@ -84,17 +87,40 @@ class ReplyProgressTest(IsolatedAsyncioTestCase):
         await reply_with_split_response(self.target, "回答", progress=self.progress)
         self.target.reply.assert_awaited_once()
 
-    async def test_rejected_embed_preserves_files_and_links(self) -> None:
-        """画像の埋め込みが拒否されても、通常の添付と掲載元を届けます。"""
+    async def test_rejected_photos_keep_sources_and_other_files(self) -> None:
+        """画像の送信失敗時には成功を前提とした文を残さず、他の添付は再送します。"""
         self.target.reply.side_effect = [discord.Forbidden(Mock(status=403), "denied"), self.status]
-        self.status.reply = AsyncMock()
-        card = discord.Embed(title="掲載元", url="https://example.org/page")
+        source = "[掲載元](https://example.org/page)"
         file = discord.File(io.BytesIO(b"data"), filename="data.csv")
+        photo = discord.File(io.BytesIO(b"photo"), filename="web-photo-1.jpg")
         try:
-            await reply_with_split_response(self.target, "回答", files=[file], embeds=[card])
-            if self.target.reply.await_args.kwargs.get("files") != [file] or "回答" not in self.target.reply.await_args.args[0]:
-                self.fail("回答または添付がありません")
-            if self.status.reply.await_args_list[0].args[0] != "<https://example.org/page>":
-                self.fail("掲載元のリンクがありません")
+            with self.assertLogs("cogs.chatbot.services.message_delivery", level="WARNING"):
+                await reply_with_split_response(
+                    self.target, "写真を添付しました", files=[photo, file], photos=PhotoDelivery((photo.filename,), source)
+                )
+            retry = self.target.reply.await_args_list[-1]
+            if retry.kwargs["files"] != [file] or source not in retry.args[0] or "添付しました" in retry.args[0]:
+                self.fail("送信結果と回答が一致しません")
         finally:
             file.close()
+            photo.close()
+
+    async def test_missing_uploaded_file_corrects_progress_reply(self) -> None:
+        """Discordからの成功応答でも、添付が欠けた場合は文面を訂正します。"""
+        self.progress.message = self.status
+        self.status.attachments = []
+        photo = discord.File(io.BytesIO(b"photo"), filename="web-photo-1.jpg")
+        try:
+            with self.assertLogs("cogs.chatbot.services.message_delivery", level="WARNING"):
+                await reply_with_split_response(
+                    self.target,
+                    "写真を添付しました",
+                    files=[photo],
+                    progress=self.progress,
+                    photos=PhotoDelivery((photo.filename,), "掲載元"),
+                )
+            correction = self.status.edit.await_args_list[-1].kwargs
+            if "写真1をDiscordに添付できませんでした" not in correction["content"] or "attachments" in correction:
+                self.fail("不足した添付の案内がありません")
+        finally:
+            photo.close()
