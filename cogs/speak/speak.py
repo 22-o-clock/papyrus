@@ -7,6 +7,7 @@ from discord.ext import commands
 
 logger = getLogger(__name__)
 
+MIN_CHOICES = 2
 SPEAK_TABLE = [
     "{0}さん、こんにちは！今日はどんな楽しいことがありましたか？",
     "{0}さん、お疲れ様です♪何かお手伝いできることありますか？",
@@ -58,6 +59,14 @@ class Speak(commands.Cog):
     async def on_ready(self) -> None:
         logger.info("%s.on_ready() is called.", __name__)
 
+    @staticmethod
+    def choose(options: list[str]) -> str:
+        """各候補を分割せず、指定された選択肢から一つを抽選する。"""
+        if len(options) < MIN_CHOICES or any(not option.strip() for option in options):
+            message = "空でない選択肢を2つ以上指定してください。"
+            raise ValueError(message)
+        return choice(options)
+
     @app_commands.command(name="hi", description="ボットがあなたに挨拶します。")
     async def hi(self, interaction: Interaction) -> None:
         """ボットがあなたに挨拶します。"""
@@ -72,13 +81,13 @@ class Speak(commands.Cog):
     async def choice_command(self, interaction: Interaction, option: str) -> None:
         """指定した選択肢の中から、ボットが1つをランダムに選びます。"""
         match = re.findall(r"\S+", option)
-        if len(match) == 1:
+        if len(match) < MIN_CHOICES:
             await interaction.response.send_message(
                 "選択肢は空白区切りで複数入力できます。選択肢は複数必要です。",
                 ephemeral=True,
             )
         else:
-            await interaction.response.send_message(f"じゃあ... {choice(match)} で決定！")
+            await interaction.response.send_message(f"じゃあ... {self.choose(match)} で決定！")
 
 
 async def setup(bot: commands.Bot) -> None:
