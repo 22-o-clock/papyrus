@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 import regex
 
 logger = getLogger(__name__)
+DISCORD_CONTENT_LIMIT = 2000
 
 # 左端から解釈し、エスケープ・コード・URLの内部を再解釈しない。
 # リンク先の括弧は対応する閉じ括弧まで消費し、クエリやフラグメントも原文を維持する。
@@ -326,9 +327,16 @@ def format_discord_messages(content: str, maximum_length: int) -> list[str]:
         message = "maximum_length must be greater than zero"
         raise ValueError(message)
     try:
-        text = normalize_links(content)
-        if discord_length(text) <= maximum_length:
-            return [text] if text.strip() else []
+        return split_discord_text(normalize_links(content), maximum_length)
+    except TimeoutError as exc:
+        raise CannotSplitError from exc
+
+
+def split_discord_text(text: str, maximum_length: int = DISCORD_CONTENT_LIMIT) -> list[str]:
+    """既存の投稿のリンクを整形せず、書式を保って上限に収まるように分割する。"""
+    if discord_length(text) <= maximum_length:
+        return [text] if text.strip() else []
+    try:
         chunks = _pack(_pieces(_group(text), maximum_length), maximum_length)
     except TimeoutError as exc:
         raise CannotSplitError from exc

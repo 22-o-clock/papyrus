@@ -8,14 +8,12 @@ import discord
 from discord import Attachment, Message, TextChannel
 
 from cogs.audit.audit import (
-    UNAVAILABLE_REPLY_PREFIX,
-    WEBHOOK_CONTENT_LIMIT,
     Audit,
     Event,
-    _create_reply_prefix,
     _has_auditable_edit,
     create_webhook_log_message,
 )
+from core.tools.replies import UNAVAILABLE_REPLY_PREFIX, fetch_reply_prefix
 
 if TYPE_CHECKING:
     from discord.ext import commands
@@ -91,7 +89,7 @@ class AuditLogMessageTest(unittest.IsolatedAsyncioTestCase):
         url = "https://discord.com/channels/1/2/456"
         for text, preview in (("通常の\n引用", "通常の引用"), ("[a](HTTPS://t.co)", r"\[a\](HTTPS: //t.co)")):
             with self.subTest(text=text):
-                prefix = await _create_reply_prefix(self._reply("member", text))
+                prefix, _ = await fetch_reply_prefix(self._reply("member", text))
                 if prefix != f"> [***in reply to @member:*** {preview}]({url})\n":
                     self.fail(prefix)
 
@@ -101,30 +99,31 @@ class AuditLogMessageTest(unittest.IsolatedAsyncioTestCase):
         start = "あ" * 19
         for emoji in ("👩‍💻", "<a:apple:123456789123456789>"):
             with self.subTest(emoji=emoji):
-                prefix = await _create_reply_prefix(self._reply("member", f"{start}{emoji}続き"))
+                prefix, _ = await fetch_reply_prefix(self._reply("member", f"{start}{emoji}続き"))
                 if prefix != f"> [***in reply to @member:*** {start}]({url}){emoji}[…]({url})\n":
                     self.fail(prefix)
 
     async def test_repeated_reply_links_do_not_crowd_out_original_content(self) -> None:
-        """リンクの繰り返しで上限を超えた場合は返信元リンクを一つにする。"""
+        """リンクの繰り返しで上限を超えた場合も引用を維持し、本文だけを添付する。"""
         message = self._reply("member", "前🍎" * 10)
         message.content = "🍊" * 880
-        content = (await create_webhook_log_message(message, Event.delete))["content"]
-        short = "> [***in reply to***](https://discord.com/channels/1/2/456)\n"
-        if (
-            not content.startswith(short + message.content + "\n")
-            or len(content.encode("utf-16-le")) // 2 > WEBHOOK_CONTENT_LIMIT
-        ):
-            self.fail(content)
+        payload = await create_webhook_log_message(message, Event.delete)
+        prefix, _ = await fetch_reply_prefix(message)
+        if not payload["content"].startswith(prefix) or "(deleted;" not in payload["content"]:
+            self.fail(payload["content"])
+        (file,) = payload["files"]
+        if file.fp.read() != message.content.encode("utf-8") or file.filename not in payload["content"]:
+            self.fail("本文を原文のまま添付できていません")
 
     async def test_continues_when_referenced_message_is_unavailable(self) -> None:
         fetch_message = AsyncMock(side_effect=_not_found())
         message = self._message(attachments=[], fetch_message=fetch_message)
         message.reference = SimpleNamespace(message_id=456)
 
-        prefix = await _create_reply_prefix(message)
+        with self.assertLogs("core.tools.replies", level="WARNING"):
+            prefix, missing = await fetch_reply_prefix(message)
 
-        if prefix != UNAVAILABLE_REPLY_PREFIX:
+        if not missing or prefix != UNAVAILABLE_REPLY_PREFIX:
             raise AssertionError(prefix)
         fetch_message.assert_awaited_once_with(456)
 
