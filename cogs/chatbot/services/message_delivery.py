@@ -4,6 +4,7 @@ import discord
 from discord import Message
 
 from cogs.chatbot.constants import DISCORD_RESPONSE_CHUNK_LENGTH
+from cogs.chatbot.services.discord_markdown import normalize_links
 
 # Discordの25 MiBのリクエスト上限から本文とmultipartヘッダーの分を確保する。
 MAX_REPLY_FILE_BYTES = 25 * 1024 * 1024 - 64 * 1024
@@ -34,7 +35,7 @@ def split_discord_response(content: str, maximum_length: int = DISCORD_RESPONSE_
     if not content:
         return []
     chunks: list[str] = []
-    remaining = content
+    remaining = normalize_links(content)
     while len(remaining) > maximum_length:
         split_at = remaining.rfind("\n", 0, maximum_length + 1)
         split_at = maximum_length if split_at <= 0 else split_at + 1
