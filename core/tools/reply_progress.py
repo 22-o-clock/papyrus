@@ -16,6 +16,7 @@ WRITING = "✍️ 回答をまとめています…"
 SEARCHING = "🔎 Webを検索しています…"
 COMPUTING = "📊 コードを実行しています…"
 _TOOL_LABELS = {
+    "select_web_images": "🔍 写真を選んでいます…",
     "search_web_images": "🔎 Webで画像を探しています…",
     "generate_image": "🎨 画像を生成しています…",
     "edit_image": "🎨 画像を編集しています…",

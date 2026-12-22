@@ -1,22 +1,35 @@
 """画像検索結果の公開URLから、Discordに添付できる画像を取得します。"""
 
 import asyncio
+import base64
 import io
 import ipaddress
 import socket
+from dataclasses import dataclass
 from http import HTTPStatus
 from logging import getLogger
 from urllib.parse import urlsplit
 
 import aiohttp
-from PIL import Image
+from PIL import Image, ImageOps
 
 from cogs.chatbot.services.web_sources import web_url
 
 logger = getLogger(__name__)
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_PIXELS = 16_000_000
+PREVIEW_EDGE = 1024
 _FORMATS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif"}
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadedImage:
+    """Discordに送る元ファイルと、同じ画像から作ったモデル確認用の静止画。"""
+
+    content: bytes
+    extension: str
+    url: str
+    preview: str
 
 
 def _public_socket(info: aiohttp.AddrInfoType) -> socket.socket:
@@ -31,14 +44,24 @@ def _public_socket(info: aiohttp.AddrInfoType) -> socket.socket:
     return socket.socket(family, kind, protocol)
 
 
-def _image_extension(data: bytes) -> str | None:
-    """画素数を制限して実際にデコードし、HTMLや破損した画像を除外します。"""
+def _decode_image(data: bytes, url: str) -> DownloadedImage | None:
+    """元のバイト列を保ち、向きを反映した縮小画像だけをモデルの入力用に変換します。"""
     try:
         with Image.open(io.BytesIO(data), formats=list(_FORMATS)) as image:
             if image.width * image.height > MAX_PIXELS:
                 return None
+            extension = _FORMATS[image.format or ""]
             image.load()
-            return _FORMATS.get(image.format or "")
+            image.thumbnail((PREVIEW_EDGE, PREVIEW_EDGE))
+            ImageOps.exif_transpose(image, in_place=True)
+            # 透過領域は白背景に合成し、アニメーションは先頭フレームだけを渡す。
+            rgba = image.convert("RGBA")
+            preview = Image.new("RGB", rgba.size, "white")
+            preview.paste(rgba, mask=rgba.getchannel("A"))
+            buffer = io.BytesIO()
+            preview.save(buffer, format="JPEG", quality=85)
+            encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+            return DownloadedImage(data, extension, url, f"data:image/jpeg;base64,{encoded}")
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         return None
 
@@ -59,7 +82,7 @@ async def _download(session: aiohttp.ClientSession, url: str, limit: int) -> byt
         return bytes(data)
 
 
-async def fetch_image(urls: tuple[str, ...], limit: int) -> tuple[bytes, str, str] | None:
+async def fetch_image(urls: tuple[str, ...], limit: int) -> DownloadedImage | None:
     """原画像を優先し、失敗時は検索結果に含まれるサムネイルを試します。
 
     Args:
@@ -67,7 +90,7 @@ async def fetch_image(urls: tuple[str, ...], limit: int) -> tuple[bytes, str, st
         limit: Discord側の添付上限バイト数。
 
     Returns:
-        画像本体、判定した拡張子、採用したURL。取得できなければNone。
+        画像本体と確認用画像、判定した拡張子、採用したURL。取得できなければNone。
 
     """
     async with aiohttp.ClientSession(
@@ -80,8 +103,8 @@ async def fetch_image(urls: tuple[str, ...], limit: int) -> tuple[bytes, str, st
         for url in urls:
             try:
                 data = await _download(session, url, min(MAX_IMAGE_BYTES, limit))
-                if data and (extension := await asyncio.to_thread(_image_extension, data)):
-                    return data, extension, url
+                if data and (image := await asyncio.to_thread(_decode_image, data, url)):
+                    return image
             except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
                 logger.info("Failed to retrieve a web image")
     return None

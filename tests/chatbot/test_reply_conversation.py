@@ -1,3 +1,4 @@
+import base64
 import datetime
 import json
 import unittest
@@ -23,6 +24,7 @@ from openai.types.responses.response_output_text import AnnotationContainerFileC
 from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, ReplyConversation
 from cogs.chatbot.services.conversation_agent import build_agent_tools
 from cogs.chatbot.services.conversation_tools import ConversationTools
+from cogs.chatbot.services.web_image_download import DownloadedImage
 from cogs.chatbot.services.web_images import MAX_CANDIDATES, WebImages
 from cogs.chatbot.use_cases.reply_conversation import ReplyConversationUseCases
 
@@ -551,13 +553,30 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
                     },
                     {**photo, "image_url": "https://example.org/copy.jpg"},
                     {**photo, "image_url": "https://example.org/d.jpg", "source_website_url": "https://example.org/alternate"},
-                    {**photo, "image_url": "https://example.org/extra.jpg"},
+                    {
+                        **photo,
+                        "image_url": "https://example.org/extra.jpg",
+                        "source_website_url": "https://example.org/unselected",
+                    },
                 ],
             }
         )
         self.responses.create.side_effect = [
             Response.model_construct(id="resp_call", usage=None, output=[call]),
             Response.model_construct(id="resp_search", usage=None, output=[search]),
+            Response.model_construct(
+                id="resp_choice",
+                usage=None,
+                output=[
+                    ResponseFunctionToolCall(
+                        id="fc_choice",
+                        type="function_call",
+                        call_id="call_choice",
+                        name="select_web_images",
+                        arguments='{"candidate_ids":[3,2,1]}',
+                    )
+                ],
+            ),
             answer(),
         ]
         names = ["web-photo-1.jpg", "web-photo-2.jpg", "web-photo-3.jpg"]
@@ -565,10 +584,11 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4, attachments=uploaded))
         self.tools.snapshot.return_value = message(4, 3, assistant=True)
 
-        async def fetch(urls: tuple[str, ...], _limit: int) -> tuple[bytes, str, str] | None:
+        async def fetch(urls: tuple[str, ...], _limit: int) -> DownloadedImage | None:
             if urls[0].endswith("c.jpg"):
                 return None
-            return urls[0].replace("copy.jpg", "a.jpg").encode(), "jpg", urls[0]
+            data = urls[0].replace("copy.jpg", "a.jpg").encode()
+            return DownloadedImage(data, "jpg", urls[0], "data:image/jpeg;base64," + base64.b64encode(data).decode())
 
         with (
             patch("cogs.chatbot.observability._record_increment", new=AsyncMock()) as usage,
@@ -584,21 +604,45 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         ensure(photo["source_website_url"] in call_args.args[0])
         tool_output = str(self.responses.create.await_args_list[2].kwargs["input"])
         ensure("blocked" not in tool_output and "UNAVAILABLE" not in tool_output and "alternate" in tool_output)
-        ensure("ready_to_attach" in tool_output and "source_only" not in tool_output)
+        ensure("unselected" in tool_output and "unselected" not in call_args.args[0])
+        ensure(call_args.args[0].index("alternate") < call_args.args[0].index("サムネイル"))
+        ensure(
+            [f.fp.getvalue() for f in call_args.kwargs["files"]]
+            == [f"https://example.org/{name}.jpg".encode() for name in ("d", "b", "a")]
+        )
+        inputs = self.responses.create.await_args_list[2].kwargs["input"][0]["output"]
+        for number, image_name in enumerate(("a", "b", "d", "extra"), 1):
+            ensure(json.loads(inputs[2 * number - 1]["text"])["candidate_id"] == number)
+            ensure(inputs[2 * number]["type"] == "input_image")
+            ensure(
+                base64.b64decode(inputs[2 * number]["image_url"].split(",")[1])
+                == f"https://example.org/{image_name}.jpg".encode()
+            )
+        ensure("ready_to_attach" in str(self.responses.create.await_args_list[3].kwargs["input"]))
         search_request = self.responses.create.await_args_list[1].kwargs
         ensure(search_request["input"] == "東京タワー" and search_request["store"] is False)
         ensure(search_request["include"] == ["web_search_call.results"])
         ensure(search_request["tools"][0]["image_settings"]["max_results"] == MAX_CANDIDATES)
-        ensure(download.await_count == MAX_CANDIDATES - 1)
+        ensure(download.await_count == MAX_CANDIDATES)
         increments = [item.args[0] for item in usage.await_args_list]
-        ensure([item.operation for item in increments] == ["reply_generation", "web_image_search", "reply_generation"])
-        ensure([item.web_search_calls for item in increments] == [0, 1, 0])
+        ensure(
+            [item.operation for item in increments]
+            == ["reply_generation", "web_image_search", "reply_generation", "reply_generation"]
+        )
+        ensure([item.web_search_calls for item in increments] == [0, 1, 0, 0])
         turn = self.repository.turns[4]
         ensure(turn.response_id == "resp_new")
-        ensure(turn.calls == [{"name": "search_web_images", "status": "completed", "requested_by_message_id": "3"}])
+        ensure(
+            turn.calls
+            == [
+                {"name": name, "status": "completed", "requested_by_message_id": "3"}
+                for name in ("search_web_images", "select_web_images")
+            ]
+        )
+        ensure("base64" not in turn.model_dump_json() and "unselected" not in turn.model_dump_json())
 
-    async def test_no_usable_photo_does_not_expose_failed_sources(self) -> None:
-        """取得に全て失敗したとき、回答生成用の結果と返信のどちらにも掲載元を残しません。"""
+    def _single_photo_response(self) -> Response:
+        """候補が1枚だけの画像検索を模擬します。"""
         search = ResponseFunctionWebSearch.model_validate(
             {
                 "id": "ws_empty",
@@ -615,13 +659,59 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
                 ],
             }
         )
-        self.responses.create.return_value = Response.model_construct(id="resp_empty", usage=None, output=[search])
+        return Response.model_construct(id="resp_empty", usage=None, output=[search])
+
+    async def test_no_usable_photo_does_not_expose_failed_sources(self) -> None:
+        """取得に全て失敗したとき、回答生成用の結果と返信のどちらにも掲載元を残しません。"""
+        self.responses.create.return_value = self._single_photo_response()
         photos = WebImages(cast("Any", self.client), 1024)
         tool = photos.tool(ReplyConversation(), 3)
         with patch("cogs.chatbot.services.web_images.fetch_image", return_value=None):
             output = await tool.on_invoke_tool(cast("Any", None), '{"query":"塔","count":1}')
         ensure(json.loads(output) == {"requested": 1, "image_results": []})
         ensure(not photos.files and not photos.links)
+
+    async def test_selection_rejects_unknown_ids_and_allows_no_match(self) -> None:
+        """実際に表示した候補だけ選択でき、該当なしなら添付も掲載元も残りません。"""
+        state = ReplyConversation()
+        photos = WebImages(cast("Any", self.client), 1024)
+        choose = photos.selection_tool(state, 3)
+        self.responses.create.return_value = self._single_photo_response()
+        image = DownloadedImage(b"photo", "png", "https://example.org/x.jpg", "data:image/jpeg;base64,AA==")
+        with patch("cogs.chatbot.services.web_images.fetch_image", return_value=image):
+            await photos.tool(state, 3).on_invoke_tool(cast("Any", None), '{"query":"塔","count":2}')
+        ensure(photos.pending and not photos.files and not photos.links)
+        for ids in ([2], [1, 1], [True], [1, 0], ["1"]):
+            await choose.on_invoke_tool(cast("Any", None), json.dumps({"candidate_ids": ids}))
+            ensure(photos.pending and not photos.files and not photos.links)
+        result = await choose.on_invoke_tool(cast("Any", None), '{"candidate_ids":[]}')
+        ensure(json.loads(result) == {"ready_to_attach": []})
+        await choose.on_invoke_tool(cast("Any", None), '{"candidate_ids":[1]}')
+        ensure(not photos.pending and not photos.files and not photos.links)
+
+    async def test_no_unreviewed_photo_when_model_skips_selection(self) -> None:
+        """選択関数を呼ばず最終回答した場合、未確定の添付や回答を会話に残しません。"""
+        self.repository.messages[3] = message(3)
+        self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4))
+        self.tools.snapshot.return_value = message(4, 3, assistant=True)
+        call = ResponseFunctionToolCall(
+            id="fc_search",
+            type="function_call",
+            call_id="call_search",
+            name="search_web_images",
+            arguments='{"query":"塔","count":1}',
+        )
+        self.responses.create.side_effect = [
+            Response.model_construct(id="resp_call", usage=None, output=[call]),
+            self._single_photo_response(),
+            answer(),
+        ]
+        image = DownloadedImage(b"photo", "jpg", "https://example.org/x.jpg", "data:image/jpeg;base64,AA==")
+        with patch("cogs.chatbot.services.web_images.fetch_image", return_value=image):
+            await self.engine.respond(self.incoming, self.tools, None)
+        sent = self.incoming.reply.await_args_list[0]
+        ensure(not sent.kwargs["files"] and sent.args[0] == "依頼に合う写真を選べませんでした。")
+        ensure(self.repository.turns[4].response_id is None)
 
     async def test_sdk_generates_and_delivers_image_with_conversation_state(self) -> None:
         """実際のRunnerから画像生成を呼び、画像返信を継続点として保存します。"""

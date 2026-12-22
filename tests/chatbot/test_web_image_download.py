@@ -1,11 +1,13 @@
 """Web写真の取得に失敗しても、壊れたファイルを添付しないことを確認します。"""
 
 import base64
+import io
 import socket
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
+from PIL import Image
 
 from cogs.chatbot.services.web_image_download import _public_socket, fetch_image
 
@@ -43,7 +45,7 @@ class WebImageDownloadTest(unittest.IsolatedAsyncioTestCase):
         for first in (response(403, b"denied"), response(200, b"<html>error</html>"), TimeoutError()):
             with patch.object(aiohttp.ClientSession, "get", side_effect=[first, response(200, PNG)]) as get:
                 result = await fetch_image((IMAGE, THUMBNAIL), len(PNG))
-                if result != (PNG, "png", THUMBNAIL):
+                if not result or (result.content, result.extension, result.url) != (PNG, "png", THUMBNAIL):
                     self.fail("サムネイルが添付候補になりませんでした")
                 get.assert_called_with(THUMBNAIL, allow_redirects=False)
 
@@ -57,6 +59,11 @@ class WebImageDownloadTest(unittest.IsolatedAsyncioTestCase):
     async def test_original_bytes_are_preserved(self) -> None:
         """URLの拡張子よりも実体を優先し、画像の再圧縮や追加取得は行いません。"""
         with patch.object(aiohttp.ClientSession, "get", return_value=response(200, PNG)) as get:
-            if await fetch_image((IMAGE, THUMBNAIL), len(PNG)) != (PNG, "png", IMAGE):
+            result = await fetch_image((IMAGE, THUMBNAIL), len(PNG))
+            if not result or (result.content, result.extension, result.url) != (PNG, "png", IMAGE):
                 self.fail("取得した画像の形式や内容が変わりました")
             get.assert_called_once_with(IMAGE, allow_redirects=False)
+            with Image.open(io.BytesIO(base64.b64decode(result.preview.removeprefix("data:image/jpeg;base64,")))) as preview:
+                preview.load()
+                if preview.format != "JPEG" or preview.size != (1, 1):
+                    self.fail("確認用の静止画を読み込めませんでした")
