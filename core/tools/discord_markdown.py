@@ -229,11 +229,16 @@ def discord_length(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2 if not text.isascii() else len(text)
 
 
-def _boundary(parts: list[str]) -> int:
+def _boundary(parts: list[str], minimum_length: int) -> int:
     """段落、改行、文末、空白の順に、末尾に近い境界を選びます。"""
     best = len(parts)
     rank = 0
+    remaining = minimum_length
     for i, part in enumerate(parts, 1):
+        if remaining > 0:
+            remaining -= discord_length(part)
+            if remaining > 0:
+                continue
         if part.endswith("\n"):
             priority = 4 if i > 1 and parts[i - 2].endswith("\n") else 3
         elif part.endswith(("。", "！", "？", ".", "!", "?")):
@@ -245,7 +250,7 @@ def _boundary(parts: list[str]) -> int:
     return best if any(p.strip() for p in parts[:best]) else len(parts)
 
 
-def _pack(pieces: Iterable[str], limit: int) -> list[str]:
+def _pack(pieces: Iterable[str], limit: int, *, minimum_length: int = 0) -> list[str]:
     """分割できない単位を上限まで詰め、次の投稿に継続します。"""
     chunks = []
     buffer: list[str] = []
@@ -255,7 +260,7 @@ def _pack(pieces: Iterable[str], limit: int) -> list[str]:
         if size > limit:
             raise CannotSplitError
         while used + size > limit:
-            cut = _boundary(buffer)
+            cut = _boundary(buffer, minimum_length)
             chunks.append("".join(buffer[:cut]))
             buffer = buffer[cut:]
             used = sum(map(discord_length, buffer))
@@ -332,12 +337,12 @@ def format_discord_messages(content: str, maximum_length: int) -> list[str]:
         raise CannotSplitError from exc
 
 
-def split_discord_text(text: str, maximum_length: int = DISCORD_CONTENT_LIMIT) -> list[str]:
+def split_discord_text(text: str, maximum_length: int = DISCORD_CONTENT_LIMIT, *, minimum_length: int = 0) -> list[str]:
     """既存の投稿のリンクを整形せず、書式を保って上限に収まるように分割する。"""
     if discord_length(text) <= maximum_length:
         return [text] if text.strip() else []
     try:
-        chunks = _pack(_pieces(_group(text), maximum_length), maximum_length)
+        chunks = _pack(_pieces(_group(text), maximum_length), maximum_length, minimum_length=minimum_length)
     except TimeoutError as exc:
         raise CannotSplitError from exc
     logger.info("Discord response split into %d chunks", len(chunks))

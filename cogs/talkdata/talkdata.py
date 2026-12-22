@@ -151,7 +151,8 @@ async def _send_history(interaction: Interaction, entries: list[str]) -> None:
             await interaction.followup.send(pending, allowed_mentions=mentions)
             pending = ""
         try:
-            parts = split_discord_text(entry)
+            # 冒頭の日時や引用だけで投稿を切らないよう、上限の半分以降で改行などを探す。
+            parts = split_discord_text(entry, minimum_length=DISCORD_CONTENT_LIMIT // 2)
         except CannotSplitError:
             # 単一のURLなど書式を維持して分割できない履歴も欠落させない。
             file = File(BytesIO(entry.encode("utf-8")), filename="history.txt")

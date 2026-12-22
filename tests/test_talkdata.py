@@ -94,6 +94,15 @@ class HistoryTest(unittest.IsolatedAsyncioTestCase):
         if any(discord_length(part) > DISCORD_CONTENT_LIMIT for part in parts):
             self.fail("投稿上限を超えています")
 
+    async def test_long_record_keeps_timestamp_and_reply_with_body(self) -> None:
+        """日時や引用の直後に改行があっても、短い冒頭だけを別送しない。"""
+        header = f"2026-01-01 09:00:00\n{UNAVAILABLE_REPLY_PREFIX}履歴1 "
+        entry = header + "あ" * 2534 + "\n<https://example.com/data.csv>\n\n(削除済)"
+        await _send_history(self.interaction, [entry])
+        first, second = [call.args[0] for call in self.interaction.followup.send.await_args_list]
+        if not first.startswith(header + "あ") or first + second != entry:
+            self.fail("見出しと本文が分離したか、原文が失われました")
+
     async def test_oversized_url_does_not_block_next_record(self) -> None:
         """分割できないURLはファイルに退避して次の履歴を送る。"""
         url = "https://example.com/" + "x" * DISCORD_CONTENT_LIMIT
