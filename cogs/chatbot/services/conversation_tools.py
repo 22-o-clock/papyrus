@@ -1,4 +1,3 @@
-import datetime
 import hashlib
 import json
 from collections.abc import Mapping
@@ -7,6 +6,7 @@ from typing import Any
 import discord
 from discord.http import Route
 
+from cogs.chatbot.models.message_search import SEARCH_MAX_OFFSET, MessageSearch
 from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, FileInputBudget
 from cogs.chatbot.repositories.member_alias import ChatbotMemberAliasRepository
 from cogs.chatbot.repositories.memory_document import ChatbotMemoryDocumentRepository
@@ -14,10 +14,7 @@ from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessage
 from cogs.chatbot.services.member_profile import PROFILE_IMAGES, member_profile
 
 MESSAGE_LIMIT = 50
-SEARCH_QUERY_LIMIT = 1024
 SEARCH_INDEX_PENDING = 110000
-SEARCH_LIMIT = 25
-SEARCH_MAX_OFFSET = 9975
 
 
 def embed_image_id(message_id: int, url: str) -> int:
@@ -71,25 +68,9 @@ ID = {"type": "string", "description": "Discord ID"}
 FUNCTION_TOOLS = [
     function(
         "search_messages",
-        "サーバー内の投稿をDiscordで検索します。保存期間の制限はありません。条件は組み合わせ可能です。",
-        {
-            "query": {
-                "type": ["string", "null"],
-                "maxLength": SEARCH_QUERY_LIMIT,
-                "description": "本文の検索語。nullで指定なし。",
-            },
-            "channel_id": {"type": ["string", "null"], "description": "対象チャンネル。nullでサーバー全体。"},
-            "author_id": {"type": ["string", "null"], "description": "投稿者ID。nullで指定なし。"},
-            "after": {"type": ["string", "null"], "description": "開始日時(タイムゾーン付きISO 8601)。nullで指定なし。"},
-            "before": {"type": ["string", "null"], "description": "終了日時(タイムゾーン付きISO 8601)。nullで指定なし。"},
-            "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": SEARCH_LIMIT, "description": "nullなら25件。"},
-            "offset": {
-                "type": ["integer", "null"],
-                "minimum": 0,
-                "maximum": SEARCH_MAX_OFFSET,
-                "description": "追加取得位置。nullなら0。",
-            },
-        },
+        "Discordの投稿を検索します。条件は組み合わせ可能で不要な条件はnull。期間制限はありません。"
+        "追加取得は同じ条件のままnext_offsetをoffsetに指定してください。",
+        MessageSearch.tool_properties(),
     ),
     function(
         "get_message",
@@ -421,13 +402,9 @@ class ConversationTools:
         インデックス準備中は検索結果なしと区別し、再試行までの秒数を返します。
         ページ末尾は返却件数ではなく検索APIの総件数から判断します。
         """
-        limit = integer_argument(args, "limit", SEARCH_LIMIT, 1, SEARCH_LIMIT)
-        offset = integer_argument(args, "offset", 0, 0, SEARCH_MAX_OFFSET)
-        params: dict[str, Any] = {"limit": limit, "offset": offset, "sort_by": "timestamp", "sort_order": "desc"}
-        params.update(search_filters(args))
-        if args.get("channel_id"):
-            channel = await self.channel(int(args["channel_id"]))
-            params["channel_id"] = [str(channel.id)]
+        params = MessageSearch.model_validate(args).params()
+        for channel_id in params.get("channel_id", []):
+            await self.channel(int(channel_id))
         # discord.pyには検索用公開メソッドがないため、既存の認証・レート制御を使う。
         data = await self.guild._state.http.request(  # noqa: SLF001
             Route("GET", "/guilds/{guild_id}/messages/search", guild_id=self.guild.id), params=params
@@ -450,7 +427,7 @@ class ConversationTools:
                     unavailable.add(str(message_id))
                     continue
                 results.append(await self._message_data(message))
-        next_offset = offset + limit
+        next_offset = params["offset"] + params["limit"]
         has_more = next_offset < data["total_results"]
         return json.dumps(
             {
@@ -535,30 +512,6 @@ class ConversationTools:
             },
             ensure_ascii=False,
         )
-
-
-def search_filters(args: dict[str, Any]) -> dict[str, Any]:
-    """検索条件を検証し、Discord APIのフィルターへ変換します。"""
-    params: dict[str, Any] = {}
-    query = args.get("query")
-    if query is not None:
-        if not isinstance(query, str) or len(query) > SEARCH_QUERY_LIMIT:
-            error_message = "検索語は1024文字以内の文字列です。"
-            raise ValueError(error_message)
-        params["content"] = query
-    if args.get("author_id"):
-        params["author_id"] = [str(int(args["author_id"]))]
-    for key, parameter in (("after", "min_id"), ("before", "max_id")):
-        if args.get(key):
-            value = datetime.datetime.fromisoformat(args[key])
-            if value.utcoffset() is None:
-                error_message = "検索日時にはタイムゾーンを指定してください。"
-                raise ValueError(error_message)
-            params[parameter] = str(discord.utils.time_snowflake(value))
-    if "min_id" in params and "max_id" in params and int(params["min_id"]) >= int(params["max_id"]):
-        error_message = "開始日時は終了日時より前にしてください。"
-        raise ValueError(error_message)
-    return params
 
 
 def integer_argument(args: dict[str, Any], key: str, default: int, minimum: int, maximum: int) -> int:

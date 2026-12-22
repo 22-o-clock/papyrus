@@ -104,6 +104,56 @@ class MessageToolsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(result["next_offset"])
 
+    async def test_combined_search_filters(self) -> None:
+        """複数の検索対象と絞り込みをDiscordのクエリに変換します。"""
+        self.request.return_value = {"messages": [], "total_results": 0}
+        await self.execute(
+            "search_messages",
+            channel_id=["10", "11", "10"],
+            author_id=["30", "31"],
+            mentions=["32"],
+            replied_to_message_id=["42"],
+            has=["file", "-video", "-link", "image"],
+            attachment_filename=["photo.png"],
+            attachment_extension=["png", "jpg"],
+            pinned=False,
+            sort="oldest",
+        )
+        self.assertEqual([call.args[0] for call in self.tools.channel.await_args_list], [10, 11])
+        self.assertEqual(
+            self.request.call_args.kwargs["params"],
+            {
+                "limit": 25,
+                "offset": 0,
+                "channel_id": ["10", "11"],
+                "author_id": ["30", "31"],
+                "mentions": ["32"],
+                "replied_to_message_id": ["42"],
+                "has": ["file", "-video", "-link", "image"],
+                "attachment_filename": ["photo.png"],
+                "attachment_extension": ["png", "jpg"],
+                "pinned": "false",
+                "sort_by": "timestamp",
+                "sort_order": "asc",
+            },
+        )
+
+    async def test_relevance_and_pinned_search(self) -> None:
+        """関連度順とピン留めを指定し、日時順の指定を省きます。"""
+        self.request.return_value = {"messages": [], "total_results": 0}
+        await self.execute("search_messages", query="旅行", sort="relevance", pinned=True)
+        params = self.request.call_args.kwargs["params"]
+        self.assertEqual(params["pinned"], "true")
+        self.assertEqual(params["sort_by"], "relevance")
+        self.assertNotIn("sort_order", params)
+
+    async def test_all_requested_channels_need_permission(self) -> None:
+        """指定チャンネルの一部に権限がない場合も検索を実行しません。"""
+        self.tools.channel.side_effect = [self.channel, ValueError("forbidden")]
+        with self.assertRaisesRegex(ValueError, "forbidden"):
+            await self.execute("search_messages", channel_id=["10", "11"])
+        self.request.assert_not_awaited()
+
     async def test_indexing_is_distinct_from_empty_results(self) -> None:
         self.request.return_value = {"code": 110000, "retry_after": 2}
         result = await self.execute("search_messages", query="test")
@@ -135,6 +185,17 @@ class MessageToolsTest(unittest.IsolatedAsyncioTestCase):
             {"limit": 26},
             {"offset": -1},
             {"query": "a" * 1025},
+            {"channel_id": []},
+            {"channel_id": ["10", "bad"]},
+            {"channel_id": ["10"] * 501},
+            {"author_id": ["30"] * 101},
+            {"mentions": [True]},
+            {"replied_to_message_id": ["-1"]},
+            {"attachment_filename": ["x" * 1025]},
+            {"attachment_extension": [""]},
+            {"has": ["unknown"]},
+            {"pinned": "false"},
+            {"sort": "random"},
             {"after": "2020-01-01"},
             {"after": "2021-01-01T00:00:00Z", "before": "2020-01-01T00:00:00Z"},
         ):
@@ -157,6 +218,18 @@ class MessageToolsTest(unittest.IsolatedAsyncioTestCase):
     def test_new_tools_are_available_to_agent(self) -> None:
         names = {tool.name for tool in build_agent_tools(self.tools, ReplyConversation(), 1)}
         self.assertTrue({"search_messages", "get_message", "get_message_context", "get_member"} <= names)
+
+    async def test_unused_search_arguments_accept_null(self) -> None:
+        """関数ツールが省略する条件をすべてnullで渡せることを確認します。"""
+        tool = next(t for t in build_agent_tools(self.tools, ReplyConversation(), 1) if t.name == "search_messages")
+        schema = cast("Any", tool).params_json_schema
+        self.assertEqual(set(schema["required"]), set(schema["properties"]))
+        self.assertIn("replied_to_message_id", schema["properties"])
+        self.request.return_value = {"messages": [], "total_results": 0}
+        await self.execute("search_messages", **dict.fromkeys(schema["required"]))
+        self.assertEqual(
+            self.request.call_args.kwargs["params"], {"limit": 25, "offset": 0, "sort_by": "timestamp", "sort_order": "desc"}
+        )
 
 
 class EmbedToolsTest(unittest.IsolatedAsyncioTestCase):
