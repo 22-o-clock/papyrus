@@ -2,11 +2,12 @@ import re
 from logging import getLogger
 from pathlib import PurePosixPath
 
-from agents import RunResult
+from agents import RunResultStreaming
 from openai import AsyncOpenAI
 from openai.types.responses.response_output_text import AnnotationContainerFileCitation
 
 from cogs.chatbot.models.reply_conversation import DOCUMENT_EXTENSIONS, GeneratedFile
+from cogs.chatbot.services.web_sources import add_web_citations
 
 logger = getLogger(__name__)
 OUTPUT_EXTENSIONS = DOCUMENT_EXTENSIONS | {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".zip"}
@@ -41,7 +42,7 @@ async def _download(client: AsyncOpenAI, citation: AnnotationContainerFileCitati
 
 
 async def collect_reply_files(
-    client: AsyncOpenAI, result: RunResult, images: list[GeneratedFile], limit: int
+    client: AsyncOpenAI, result: RunResultStreaming, images: list[GeneratedFile], limit: int
 ) -> tuple[str, list[GeneratedFile]]:
     """最終回答に引用された生成物だけを既存の画像と一緒に返します。
 
@@ -55,14 +56,21 @@ async def collect_reply_files(
         内部リンクを除いた本文と添付。取得失敗時は本文に理由を追記します。
 
     """
-    text = SANDBOX_LINK.sub(r"\1", result.final_output or "")
+    # SDKは最後のメッセージのテキストを連結する。内部リンクの置換前に原文の引用位置を使う。
+    messages = [
+        item
+        for item in result.raw_responses[-1].output
+        if item.type == "message" and item.phase != "commentary" and item.status == "completed"
+    ]
+    parts = [part for part in messages[-1].content if part.type == "output_text"] if messages else []
+    text = add_web_citations(result.final_output or "", parts)
+    text = SANDBOX_LINK.sub(r"\1", text)
     text = SANDBOX_PATH.sub("生成ファイル", text)
     files = list(images)
     names = {image.filename.casefold() for image in images}
     citations = {
         (a.container_id, a.file_id): a
-        for item in result.raw_responses[-1].output
-        if item.type == "message" and item.phase != "commentary" and item.status == "completed"
+        for item in messages
         for part in item.content
         if part.type == "output_text"
         for a in part.annotations

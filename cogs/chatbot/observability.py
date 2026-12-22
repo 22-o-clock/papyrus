@@ -60,8 +60,17 @@ async def observe_chatbot_api_call[T](
     try:
         response = await request
     except Exception:
-        await _record_increment(ApiUsageIncrement(operation=operation, model=model, succeeded=False, item_count=item_count))
+        await record_chatbot_api_result(operation, model, None, item_count=item_count)
         raise
+    await record_chatbot_api_result(operation, model, response, item_count=item_count)
+    return response
+
+
+async def record_chatbot_api_result(operation: str, model: str, response: object | None, *, item_count: int = 1) -> None:
+    """通常応答とストリーミングの完了時に共通の利用量を記録します。失敗時はNoneを渡します。"""
+    if response is None:
+        await _record_increment(ApiUsageIncrement(operation=operation, model=model, succeeded=False, item_count=item_count))
+        return
 
     usage = getattr(response, "usage", None)
     input_tokens = _integer_attribute(usage, "input_tokens", "prompt_tokens")
@@ -113,7 +122,6 @@ async def observe_chatbot_api_call[T](
             code_interpreter_sessions=code_interpreter_sessions,
         )
     )
-    return response
 
 
 async def _record_increment(increment: ApiUsageIncrement) -> None:

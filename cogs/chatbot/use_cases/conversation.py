@@ -38,6 +38,7 @@ from cogs.chatbot.services.response_policy import (
     should_reset_conversation,
 )
 from core.runtime_environment import RuntimeEnvironment, get_runtime_environment
+from core.tools.reply_progress import ReplyProgress, is_progress_message
 
 from .attachment import AttachmentUseCases
 from .custom_profile import (
@@ -272,6 +273,8 @@ class ConversationUseCases:
     async def on_message(self, message: Message) -> None:
         if not self.runtime_environment.should_process_chatbot_channel(message.channel.id):
             return
+        if is_progress_message(message) and self._is_self_message(message):
+            return
         # 起動直後の不完全な文脈で応答せず、履歴同期後に受信イベントを処理する。
         await self._history_sync_complete.wait()
         # 明示的に呼ばれる前の投稿も長期記憶用に保存する。
@@ -335,12 +338,15 @@ class ConversationUseCases:
             self.bot,
             self.member_alias_repository,
         )
+        progress = ReplyProgress(message)
         try:
-            sent, profile_name = await self.reply_conversations.respond(message, tools, custom_profile)
+            sent, profile_name = await self.reply_conversations.respond(message, tools, custom_profile, progress=progress)
             await self._record_sent_profiles(sent, profile_name)
         except Exception as exc:
             logger.exception("Failed to generate reply conversation (message_id=%s)", message.id)
-            await message.reply(get_generation_failure_message(exc))
+            error = get_generation_failure_message(exc)
+            if not await progress.finish_error(error):
+                await message.reply(error)
 
     @staticmethod
     def _custom_profile_directive_error_message(error: InvalidCustomProfileDirectiveError) -> str:
@@ -369,6 +375,8 @@ class ConversationUseCases:
     async def on_message_edit(self, before: Message, after: Message) -> None:
         """編集された投稿を短期保存と現在の短期記憶へ反映します。"""
         if not self.runtime_environment.should_process_chatbot_channel(after.channel.id):
+            return
+        if is_progress_message(after) and self._is_self_message(after):
             return
         state = await self._ensure_channel_state(after.channel.id)
         async with state.lock:

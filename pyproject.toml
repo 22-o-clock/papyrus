@@ -20,6 +20,7 @@ dependencies = [
     "tiktoken>=0.14.0",
     "unidecode>=1.4.0",
     "openai-agents>=0.24.0",
+    "pillow>=13.0.0",
 ]
 
 [dependency-groups]

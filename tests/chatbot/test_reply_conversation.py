@@ -1,6 +1,8 @@
+import base64
 import datetime
 import json
 import unittest
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -9,12 +11,21 @@ import discord
 import httpx2
 from agents import FunctionTool
 from openai import AsyncOpenAI, NotFoundError
-from openai.types.responses import Response, ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
-from openai.types.responses.response_output_text import AnnotationContainerFileCitation
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseFunctionToolCall,
+    ResponseFunctionWebSearch,
+    ResponseOutputMessage,
+    ResponseOutputText,
+)
+from openai.types.responses.response_output_text import AnnotationContainerFileCitation, AnnotationURLCitation
 
 from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, ReplyConversation
 from cogs.chatbot.services.conversation_agent import build_agent_tools
 from cogs.chatbot.services.conversation_tools import ConversationTools
+from cogs.chatbot.services.web_image_download import DownloadedImage
+from cogs.chatbot.services.web_images import WebImages
 from cogs.chatbot.use_cases.reply_conversation import ReplyConversationUseCases
 
 
@@ -60,6 +71,20 @@ def citation(file_id: str, filename: str) -> AnnotationContainerFileCitation:
     )
 
 
+class ResponsesMock(AsyncMock):
+    """SDKのストリーム要求には完了イベント、通常要求には従来どおり応答を返します。"""
+
+    async def _execute_mock_call(self, *args: object, **kwargs: object) -> object:
+        response = await super()._execute_mock_call(*args, **kwargs)
+        if not kwargs.get("stream"):
+            return response
+
+        async def events() -> AsyncIterator[ResponseCompletedEvent]:
+            yield ResponseCompletedEvent(type="response.completed", response=response, sequence_number=0)
+
+        return events()
+
+
 class MemoryRepository:
     def __init__(self) -> None:
         self.messages: dict[int, ConversationMessage] = {}
@@ -85,15 +110,13 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.repository = MemoryRepository()
         self.responses = SimpleNamespace(
-            create=AsyncMock(),
+            create=ResponsesMock(),
             input_tokens=SimpleNamespace(count=AsyncMock(return_value=SimpleNamespace(input_tokens=100))),
         )
         self.client = SimpleNamespace(responses=self.responses)
         self.engine = ReplyConversationUseCases(cast("Any", self.client), cast("Any", self.repository))  # type: ignore[arg-type]
         self.typing = AsyncMock()
-        self.incoming = SimpleNamespace(
-            id=3, channel=SimpleNamespace(id=10, name="general", typing=Mock(return_value=self.typing))
-        )
+        self.incoming = SimpleNamespace(id=3, channel=SimpleNamespace(id=10, name="general", typing=self.typing))
         self.tools: Any = SimpleNamespace(
             snapshot=AsyncMock(),
             channel=AsyncMock(),
@@ -186,10 +209,10 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-    async def test_typing_stops_before_sending_and_persisting_reply(self) -> None:
+    async def test_typing_sent_once_before_generation(self) -> None:
+        """回答の準備を始める前に入力中表示を一度だけ送ります。"""
         events = []
-        self.typing.__aenter__.side_effect = lambda: events.append("typing_start")
-        self.typing.__aexit__.side_effect = lambda *_: events.append("typing_stop")
+        self.typing.side_effect = lambda: events.append("typing")
         self.repository.messages[3] = message(3)
         self.tools.snapshot.return_value = message(4, 3, assistant=True)
 
@@ -204,7 +227,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         self.responses.create.side_effect = generate
         with patch("cogs.chatbot.use_cases.reply_conversation.reply_with_split_response", new=send):
             await self.engine.respond(self.incoming, self.tools, None)
-        ensure(events == ["typing_start", "generate", "typing_stop", "send"])
+        ensure(events == ["typing", "generate", "send"])
         ensure(self.repository.turns[4].response_id == "resp_new")
 
     def test_user_input_separates_body_metadata_and_media(self) -> None:
@@ -281,7 +304,8 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             result = str(await tools.execute("get_attachment", arguments))
             ensure("上限" in result and "fresh" not in result)
 
-    async def test_typing_stops_when_generation_fails(self) -> None:
+    async def test_typing_not_repeated_when_generation_fails(self) -> None:
+        """生成に失敗しても入力中表示を繰り返しません。"""
         self.repository.messages[3] = message(3)
         self.responses.create.side_effect = ValueError("generation failed")
         try:
@@ -290,7 +314,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             pass
         else:
             self.fail("Generation should fail")
-        self.typing.__aexit__.assert_awaited_once()
+        self.typing.assert_awaited_once()
 
     async def test_follows_only_ancestors_and_preserves_original_text(self) -> None:
         self.repository.messages = {1: message(1), 2: message(2, 1), 3: message(3, 1)}
@@ -457,7 +481,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         self.tools.snapshot.return_value = message(4, 3, assistant=True)
         result = answer()
         part = cast("Any", result.output[0]).content[0]
-        part.text = "資料 [表](sandbox:/mnt/data/data.xlsx) [参考](https://example.com)"
+        part.text = "資料 [表](sandbox:/mnt/data/data.xlsx) [参考](https://example.com)\n受付は金曜。開催は日曜。"
         part.annotations = [
             citation("first", "../data.xlsx"),
             citation("first", "../data.xlsx"),
@@ -465,6 +489,13 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             citation("lost", "lost.csv"),
             citation("bad", "bad.exe"),
             citation("second", "data.xlsx"),
+            AnnotationURLCitation(
+                type="url_citation",
+                start_index=part.text.index("受付"),
+                end_index=part.text.index("開催"),
+                title="募集要項",
+                url="https://example.com/entry",
+            ),
         ]
         self.responses.create.return_value = result
         async with AsyncOpenAI(
@@ -479,9 +510,210 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             self.fail("添付付き返信が送られていません")
         text = sent.args[0]
         ensure("sandbox:" not in text and "[参考](https://example.com)" in text)
+        ensure("受付は金曜。 [募集要項](https://example.com/entry)開催は日曜。" in text)
         ensure("上限" in text and "取得できません" in text and "対応していない" in text)
         ensure([f.filename for f in sent.kwargs["files"]] == ["data.xlsx", "data-2.xlsx"])
         ensure("PRIVATE FILE" not in self.repository.turns[4].model_dump_json())
+
+    async def test_sdk_searches_existing_images_and_reports_usage(self) -> None:
+        """画像検索結果の掲載元、表示件数、利用量、次の返信の継続点を検証します。"""
+        self.repository.messages[3] = message(3)
+        call = ResponseFunctionToolCall(
+            id="fc_search",
+            type="function_call",
+            call_id="call_search",
+            name="search_web_images",
+            arguments='{"query":"東京タワー","candidate_count":8}',
+        )
+        photo = {
+            "type": "image_result",
+            "image_url": "https://example.org/a.jpg",
+            "source_website_url": "https://example.org/page",
+            "caption": "東京タワー",
+        }
+        search = ResponseFunctionWebSearch.model_validate(
+            {
+                "id": "ws_test",
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "search", "query": "東京タワー"},
+                "results": [
+                    {**photo, "source_website_url": None},
+                    {**photo, "source_website_url": "javascript:alert(0)"},
+                    {**photo, "image_url": "file:///local.png"},
+                    photo,
+                    photo,
+                    {**photo, "image_url": None, "thumbnail_url": "https://example.org/b.jpg"},
+                    {
+                        **photo,
+                        "image_url": "https://example.org/c.jpg",
+                        "source_website_url": "https://example.org/blocked",
+                        "caption": "UNAVAILABLE",
+                    },
+                    {**photo, "image_url": "https://example.org/copy.jpg"},
+                    {**photo, "image_url": "https://example.org/d.jpg", "source_website_url": "https://example.org/alternate"},
+                    {
+                        **photo,
+                        "image_url": "https://example.org/extra.jpg",
+                        "source_website_url": "https://example.org/unselected",
+                    },
+                ],
+            }
+        )
+        self.responses.create.side_effect = [
+            Response.model_construct(id="resp_call", usage=None, output=[call]),
+            Response.model_construct(id="resp_search", usage=None, output=[search]),
+            Response.model_construct(
+                id="resp_choice",
+                usage=None,
+                output=[
+                    ResponseFunctionToolCall(
+                        id="fc_choice",
+                        type="function_call",
+                        call_id="call_choice",
+                        name="select_web_images",
+                        arguments='{"candidate_ids":[3,2,1]}',
+                    )
+                ],
+            ),
+            answer(),
+        ]
+        names = ["web-photo-1.jpg", "web-photo-2.jpg", "web-photo-3.jpg"]
+        uploaded = [SimpleNamespace(filename=name) for name in names]
+        self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4, attachments=uploaded))
+        self.tools.snapshot.return_value = message(4, 3, assistant=True)
+
+        async def fetch(urls: tuple[str, ...], _limit: int) -> DownloadedImage | None:
+            if urls[0].endswith("c.jpg"):
+                return None
+            data = urls[0].replace("copy.jpg", "a.jpg").encode()
+            return DownloadedImage(data, "jpg", urls[0], "data:image/jpeg;base64," + base64.b64encode(data).decode())
+
+        with (
+            patch("cogs.chatbot.observability._record_increment", new=AsyncMock()) as usage,
+            patch("cogs.chatbot.services.web_images.fetch_image", side_effect=fetch) as download,
+        ):
+            await self.engine.respond(self.incoming, self.tools, None)
+        self.incoming.reply.assert_awaited_once()
+        call_args = self.incoming.reply.await_args_list[0]
+        ensure([f.filename for f in call_args.kwargs["files"]] == names)
+        ensure(call_args.kwargs["suppress_embeds"] and "embeds" not in call_args.kwargs)
+        ensure("画像取得不可" not in call_args.args[0] and "サムネイル" in call_args.args[0])
+        ensure("blocked" not in call_args.args[0] and "alternate" in call_args.args[0])
+        ensure(photo["source_website_url"] in call_args.args[0])
+        tool_output = str(self.responses.create.await_args_list[2].kwargs["input"])
+        ensure("blocked" not in tool_output and "UNAVAILABLE" not in tool_output and "alternate" in tool_output)
+        ensure("unselected" in tool_output and "unselected" not in call_args.args[0])
+        ensure(call_args.args[0].index("alternate") < call_args.args[0].index("サムネイル"))
+        ensure(
+            [f.fp.getvalue() for f in call_args.kwargs["files"]]
+            == [f"https://example.org/{name}.jpg".encode() for name in ("d", "b", "a")]
+        )
+        inputs = self.responses.create.await_args_list[2].kwargs["input"][0]["output"]
+        for number, image_name in enumerate(("a", "b", "d", "extra"), 1):
+            ensure(json.loads(inputs[2 * number - 1]["text"])["candidate_id"] == number)
+            ensure(inputs[2 * number]["type"] == "input_image")
+            ensure(
+                base64.b64decode(inputs[2 * number]["image_url"].split(",")[1])
+                == f"https://example.org/{image_name}.jpg".encode()
+            )
+        ensure("ready_to_attach" in str(self.responses.create.await_args_list[3].kwargs["input"]))
+        search_request = self.responses.create.await_args_list[1].kwargs
+        ensure(search_request["input"] == "東京タワー" and search_request["store"] is False)
+        ensure(search_request["include"] == ["web_search_call.results"])
+        ensure(search_request["tools"][0]["image_settings"]["max_results"] == json.loads(call.arguments)["candidate_count"])
+        ensure(
+            [args.args[0][0] for args in download.await_args_list]
+            == [f"https://example.org/{photo}.jpg" for photo in ("a", "b", "c", "copy", "d", "extra")]
+        )
+        increments = [item.args[0] for item in usage.await_args_list]
+        ensure(
+            [item.operation for item in increments]
+            == ["reply_generation", "web_image_search", "reply_generation", "reply_generation"]
+        )
+        ensure([item.web_search_calls for item in increments] == [0, 1, 0, 0])
+        turn = self.repository.turns[4]
+        ensure(turn.response_id == "resp_new")
+        ensure(
+            turn.calls
+            == [
+                {"name": name, "status": "completed", "requested_by_message_id": "3"}
+                for name in ("search_web_images", "select_web_images")
+            ]
+        )
+        ensure("base64" not in turn.model_dump_json() and "unselected" not in turn.model_dump_json())
+
+    def _single_photo_response(self) -> Response:
+        """候補が1枚だけの画像検索を模擬します。"""
+        search = ResponseFunctionWebSearch.model_validate(
+            {
+                "id": "ws_empty",
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "search", "query": "塔"},
+                "results": [
+                    {
+                        "type": "image_result",
+                        "image_url": "https://example.org/x.jpg",
+                        "source_website_url": "https://example.org/blocked",
+                        "caption": "BLOCKED",
+                    }
+                ],
+            }
+        )
+        return Response.model_construct(id="resp_empty", usage=None, output=[search])
+
+    async def test_no_usable_photo_does_not_expose_failed_sources(self) -> None:
+        """取得に全て失敗したとき、回答生成用の結果と返信のどちらにも掲載元を残しません。"""
+        self.responses.create.return_value = self._single_photo_response()
+        photos = WebImages(cast("Any", self.client), 1024)
+        tool = photos.tool(ReplyConversation(), 3)
+        with patch("cogs.chatbot.services.web_images.fetch_image", return_value=None):
+            output = await tool.on_invoke_tool(cast("Any", None), '{"query":"塔","candidate_count":1}')
+        ensure(json.loads(output)["image_results"] == [] and "blocked" not in output)
+        ensure(not photos.files and not photos.links)
+
+    async def test_selection_rejects_unknown_ids_and_allows_no_match(self) -> None:
+        """実際に表示した候補だけ選択でき、該当なしなら添付も掲載元も残りません。"""
+        state = ReplyConversation()
+        photos = WebImages(cast("Any", self.client), 1024)
+        choose = photos.selection_tool(state, 3)
+        self.responses.create.return_value = self._single_photo_response()
+        image = DownloadedImage(b"photo", "png", "https://example.org/x.jpg", "data:image/jpeg;base64,AA==")
+        with patch("cogs.chatbot.services.web_images.fetch_image", return_value=image):
+            await photos.tool(state, 3).on_invoke_tool(cast("Any", None), '{"query":"塔","candidate_count":2}')
+        ensure(photos.pending and not photos.files and not photos.links)
+        for ids in ([2], [1, 1]):
+            await choose.on_invoke_tool(cast("Any", None), json.dumps({"candidate_ids": ids}))
+            ensure(photos.pending and not photos.files and not photos.links)
+        result = await choose.on_invoke_tool(cast("Any", None), '{"candidate_ids":[]}')
+        ensure(json.loads(result) == {"ready_to_attach": []})
+        await choose.on_invoke_tool(cast("Any", None), '{"candidate_ids":[1]}')
+        ensure(not photos.pending and not photos.files and not photos.links)
+
+    async def test_no_unreviewed_photo_when_model_skips_selection(self) -> None:
+        """選択関数を呼ばず最終回答した場合、未確定の添付や回答を会話に残しません。"""
+        self.repository.messages[3] = message(3)
+        self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4))
+        self.tools.snapshot.return_value = message(4, 3, assistant=True)
+        call = ResponseFunctionToolCall(
+            id="fc_search",
+            type="function_call",
+            call_id="call_search",
+            name="search_web_images",
+            arguments='{"query":"塔","candidate_count":1}',
+        )
+        self.responses.create.side_effect = [
+            Response.model_construct(id="resp_call", usage=None, output=[call]),
+            self._single_photo_response(),
+            answer(),
+        ]
+        image = DownloadedImage(b"photo", "jpg", "https://example.org/x.jpg", "data:image/jpeg;base64,AA==")
+        with patch("cogs.chatbot.services.web_images.fetch_image", return_value=image):
+            await self.engine.respond(self.incoming, self.tools, None)
+        sent = self.incoming.reply.await_args_list[0]
+        ensure(not sent.kwargs["files"] and sent.args[0] == "依頼に合う写真を選べませんでした。")
+        ensure(self.repository.turns[4].response_id is None)
 
     async def test_sdk_generates_and_delivers_image_with_conversation_state(self) -> None:
         """実際のRunnerから画像生成を呼び、画像返信を継続点として保存します。"""
