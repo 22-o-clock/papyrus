@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import datetime
 import json
@@ -10,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import discord
 import httpx2
 from agents import FunctionTool
-from openai import AsyncOpenAI, NotFoundError
+from openai import AsyncOpenAI, BadRequestError, NotFoundError
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
@@ -22,6 +23,7 @@ from openai.types.responses import (
 from openai.types.responses.response_output_text import AnnotationContainerFileCitation, AnnotationURLCitation
 
 from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, ReplyConversation
+from cogs.chatbot.services.attachment_analysis import analyze_attachment
 from cogs.chatbot.services.conversation_agent import build_agent_tools
 from cogs.chatbot.services.conversation_tools import ConversationTools
 from cogs.chatbot.services.web_image_download import DownloadedImage
@@ -371,6 +373,73 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         ensure(state.response_id is None)
         self.responses.create.assert_not_awaited()
 
+    async def test_embed_image_data_stays_out_of_saved_conversation(self) -> None:
+        """モデルの入力だけに画像本体を入れ、会話にはプロキシURLを残します。"""
+        current = message(3)
+        proxy = "https://images-ext-1.discordapp.net/external/test"
+        current.attachments = [ConversationAttachment(attachment_id=-1, filename="embed", kind="image", url=proxy)]
+        self.repository.messages[3] = current
+        self.tools.snapshot.return_value = message(4, 3, assistant=True)
+        self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4))
+        self.responses.create.return_value = answer()
+        data = "data:image/jpeg;base64,dGVzdA=="
+        with patch("cogs.chatbot.use_cases.reply_conversation.discord_image_input", new=AsyncMock(return_value=data)) as fetch:
+            await self.engine.respond(self.incoming, self.tools, None)
+        fetch.assert_awaited_once_with(proxy)
+        ensure(data in json.dumps(self.responses.create.call_args.kwargs["input"]))
+        saved = self.repository.turns[4].model_dump_json()
+        ensure(proxy in saved and data not in saved)
+
+    async def test_rebuild_describes_embed_using_proxy_and_separate_text_limits(self) -> None:
+        """会話の復元でも元画像に対応するプロキシを使い、要約と重要テキストを分けます。"""
+        old = message(1)
+        old.attachments = [ConversationAttachment(attachment_id=-1, filename="embed", kind="image", url="original")]
+        old.embeds = [
+            {"image": {"url": "original", "attachment_id": "-1"}},
+            {"thumbnail": {"url": "original", "proxy_url": "proxy", "attachment_id": "-1"}},
+            {"image": {"url": "original", "attachment_id": "-1"}},
+        ]
+        state = ReplyConversation(messages=[old, message(2, 1)])
+        self.responses.parse = AsyncMock(
+            return_value=SimpleNamespace(output_parsed=SimpleNamespace(summary="a" * 320, important_text="b" * 520))
+        )
+        await self.engine.rebuild(state, 2, self.tools)
+        parts = self.responses.parse.await_args_list[0].kwargs["input"][0]["content"]
+        ensure(parts[1]["image_url"] == "proxy")
+        ensure("300文字" in parts[0]["text"] and "500文字" in parts[0]["text"])
+        ensure(old.attachments[0].summary == "a" * 300)
+        ensure(old.attachments[0].important_text == "b" * 500)
+
+    async def test_proxy_download_failure_falls_back_once(self) -> None:
+        """プロキシから取得できなかった場合だけ元URLを試します。"""
+        http_response = httpx2.Response(400, request=httpx2.Request("POST", "https://api.openai.com/v1/responses"))
+        failure = BadRequestError("Error while downloading file", response=http_response, body=None)
+        success = SimpleNamespace(output_parsed=SimpleNamespace(summary="画像", important_text=""))
+        self.responses.parse = AsyncMock(side_effect=[failure, success])
+        result = await analyze_attachment(
+            self.engine.client, "model", "attachment_analysis", "image", "original", proxy_url="proxy"
+        )
+        ensure(result is not None and result.summary == "画像")
+        ensure(
+            [call.kwargs["input"][0]["content"][1]["image_url"] for call in self.responses.parse.await_args_list]
+            == ["proxy", "original"]
+        )
+
+    async def test_proxy_does_not_retry_other_bad_requests(self) -> None:
+        """取得とは関係のないAPIエラーで重複したリクエストを送りません。"""
+        error = BadRequestError(
+            "Invalid schema",
+            response=httpx2.Response(400, request=httpx2.Request("POST", "https://api.openai.com/v1/responses")),
+            body=None,
+        )
+        self.responses.parse = AsyncMock(side_effect=error)
+        try:
+            await analyze_attachment(self.engine.client, "model", "attachment_analysis", "image", "original", proxy_url="proxy")
+        except BadRequestError:
+            self.responses.parse.assert_awaited_once()
+        else:
+            self.fail("無関係なAPIエラーを無視しました")
+
     async def test_rebuild_retains_text_without_local_token_counting(self) -> None:
         """復元時は本文を削らず、圧縮をサーバーに任せます。"""
         state = ReplyConversation(messages=[message(1), message(2, 1)])
@@ -407,7 +476,8 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         params = self.responses.create.call_args.kwargs
         ensure(params["previous_response_id"] == "resp_old")
         ensure(params["model"] == "gpt-6.2-sol")
-        ensure(params["context_management"] == [{"type": "compaction", "compact_threshold": 30_000}])
+        ensure(params["context_management"] == [{"type": "compaction", "compact_threshold": 100_000}])
+        ensure(params["parallel_tool_calls"] is True)
         self.responses.input_tokens.count.assert_not_awaited()
         ensure(len(params["input"]) == 1)
         ensure("custom" in params["instructions"])
@@ -788,6 +858,70 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         self.client.images.edit.assert_awaited_once()
         ensure(self.repository.turns[4].response_id == "resp_new")
         ensure(self.repository.turns[4].calls[0]["name"] == "edit_image")
+
+    async def test_sdk_limits_concurrent_discord_calls_and_matches_results(self) -> None:
+        """4件を一度に要求しても実行は最大3件で、結果が元の呼び出しに対応します。"""
+        self.repository.messages[3] = message(3)
+        self.tools.snapshot.return_value = message(4, 3, assistant=True)
+        self.incoming.reply = AsyncMock(return_value=SimpleNamespace(id=4))
+        calls = [
+            ResponseFunctionToolCall(
+                id=f"fc_{i}",
+                type="function_call",
+                call_id=f"call_{i}",
+                name="get_message",
+                arguments=json.dumps({"channel_id": "10", "message_id": str(i)}),
+            )
+            for i in range(1, 5)
+        ]
+        self.responses.create.side_effect = [Response.model_construct(id="resp_tools", usage=None, output=calls), answer()]
+        expected_peak = 3
+        active = peak = 0
+        ready = asyncio.Event()
+
+        async def fetch(_name: str, arguments: str) -> str:
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            if active == expected_peak:
+                ready.set()
+            await asyncio.wait_for(ready.wait(), 2)
+            active -= 1
+            return json.loads(arguments)["message_id"]
+
+        self.tools.execute.side_effect = fetch
+        await self.engine.respond(self.incoming, self.tools, None)
+        ensure(peak == expected_peak)
+        outputs = self.responses.create.call_args.kwargs["input"]
+        ensure({item["call_id"]: item["output"] for item in outputs} == {f"call_{i}": str(i) for i in range(1, 5)})
+
+    async def test_image_tools_share_one_lock_per_reply(self) -> None:
+        """同じ回答内の画像検索・選択・生成・編集は同時実行しません。"""
+        active = peak = 0
+
+        async def invoke(_context: object, _arguments: str) -> str:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0)
+            active -= 1
+            return "ok"
+
+        def tool(name: str) -> FunctionTool:
+            return FunctionTool(
+                name=name, description=name, params_json_schema={"type": "object", "properties": {}}, on_invoke_tool=invoke
+            )
+
+        images, web = Mock(), Mock()
+        images.tool.return_value = tool("generate_image")
+        images.edit_tool.return_value = tool("edit_image")
+        web.tool.return_value = tool("search_web_images")
+        web.selection_tool.return_value = tool("select_web_images")
+        tools = build_agent_tools(self.tools, ReplyConversation(), 1, images, web)
+        outputs = await asyncio.gather(
+            *(t.on_invoke_tool(Mock(), "{}") for t in tools if isinstance(t, FunctionTool) and "image" in t.name)
+        )
+        ensure(outputs == ["ok"] * 4 and peak == 1)
 
     async def test_sdk_executes_attachment_and_continues_with_native_media(self) -> None:
         """実際のRunnerでツール実行から画像・PDF付きの継続生成までを検証します。"""

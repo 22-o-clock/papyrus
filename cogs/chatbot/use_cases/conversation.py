@@ -8,7 +8,12 @@ from discord.ext import commands
 from openai import AsyncOpenAI, RateLimitError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from cogs.chatbot.constants import DEFAULT_CONVERSATION_RESET_MINUTES, EMBED_IMAGE_MAX_COUNT
+from cogs.chatbot.constants import (
+    ATTACHMENT_IMPORTANT_TEXT_MAX_CHARACTERS,
+    ATTACHMENT_SUMMARY_MAX_CHARACTERS,
+    DEFAULT_CONVERSATION_RESET_MINUTES,
+    EMBED_IMAGE_MAX_COUNT,
+)
 from cogs.chatbot.models import ChannelProcessingState, CustomProfile
 from cogs.chatbot.repositories.custom_profile import CustomProfileRepository
 from cogs.chatbot.repositories.environment import DatabaseEnvironmentRepository
@@ -133,8 +138,9 @@ class ConversationUseCases:
                                 filename=attachment.filename,
                                 kind=attachment.kind,
                                 analysis_status=attachment.analysis_status,
-                                summary=self.attachment_use_cases.truncate_context(attachment.summary),
-                                important_text=self.attachment_use_cases.truncate_context(attachment.important_text),
+                                summary=attachment.summary and attachment.summary[:ATTACHMENT_SUMMARY_MAX_CHARACTERS],
+                                important_text=attachment.important_text
+                                and attachment.important_text[:ATTACHMENT_IMPORTANT_TEXT_MAX_CHARACTERS],
                             )
                         )
                     reactions_by_message_id = {
@@ -535,40 +541,45 @@ class ConversationUseCases:
 
     async def _save_message_media(self, message: Message) -> None:
         """通常添付とEmbed画像を保存し、重複URLを除いて解析します。"""
-        media: list[tuple[int, str, str, str | None, str]] = []
+        media: list[StoredAttachmentInput] = []
         for attachment in message.attachments:
             kind = self.attachment_use_cases.get_kind(attachment.content_type)
             if kind is not None:
-                media.append((attachment.id, attachment.url, attachment.filename, attachment.content_type, kind))
+                media.append(
+                    StoredAttachmentInput(
+                        id=attachment.id,
+                        message_id=message.id,
+                        url=attachment.url,
+                        filename=attachment.filename,
+                        content_type=attachment.content_type,
+                        kind=kind,
+                    )
+                )
 
-        seen_urls = {url for _, url, _, _, _ in media}
-        embed_image_urls: list[str] = []
+        # プロキシの有無やURLの変化で同じ画像のIDや保存先が変わらないよう、元URLで識別する。
+        attached = {item.url for item in media}
+        proxies: dict[str, str | None] = {}
         for embed in message.embeds:
             for image in (embed.image, embed.thumbnail):
-                url = image.url if image is not None else None
-                if url and url not in seen_urls:
-                    seen_urls.add(url)
-                    embed_image_urls.append(url)
-                    if len(embed_image_urls) == EMBED_IMAGE_MAX_COUNT:
-                        break
-            if len(embed_image_urls) == EMBED_IMAGE_MAX_COUNT:
-                break
-        for position, url in enumerate(embed_image_urls):
-            attachment_id = embed_image_id(message.id, url)
-            media.append((attachment_id, url, f"embed-image-{position + 1}", None, "image"))
-
-        for attachment_id, url, filename, content_type, kind in media:
-            await self.short_term_message_repository.save_attachment(
+                if not image or not image.url or image.url in attached:
+                    continue
+                if image.url in proxies or len(proxies) < EMBED_IMAGE_MAX_COUNT:
+                    proxies[image.url] = proxies.get(image.url) or image.proxy_url
+        for position, url in enumerate(proxies, start=1):
+            media.append(
                 StoredAttachmentInput(
-                    id=attachment_id,
+                    id=embed_image_id(message.id, url),
                     message_id=message.id,
                     url=url,
-                    filename=filename,
-                    content_type=content_type,
-                    kind=kind,
+                    filename=f"embed-image-{position}",
+                    content_type=None,
+                    kind="image",
                 )
             )
-            self.attachment_use_cases.schedule(message.id, attachment_id, filename, url, kind)
+
+        for item in media:
+            await self.short_term_message_repository.save_attachment(item)
+            self.attachment_use_cases.schedule(item, proxy_url=proxies.get(item.url))
 
     async def _record_sent_profiles(
         self,

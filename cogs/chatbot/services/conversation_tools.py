@@ -1,23 +1,23 @@
-import datetime
 import hashlib
 import json
+from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
 
 import discord
 from discord.http import Route
 
+from cogs.chatbot.models.message_search import SEARCH_MAX_OFFSET, MessageSearch
 from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, FileInputBudget
 from cogs.chatbot.repositories.member_alias import ChatbotMemberAliasRepository
 from cogs.chatbot.repositories.memory_document import ChatbotMemoryDocumentRepository
-from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessageRepository
+from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessageRepository, ChatbotStoredAttachment
 from cogs.chatbot.services.member_profile import PROFILE_IMAGES, member_profile
+from cogs.chatbot.services.web_image_download import discord_image_input
 
-MESSAGE_LIMIT = 50
-SEARCH_QUERY_LIMIT = 1024
+DEFAULT_MESSAGE_LIMIT = 50
+MESSAGE_LIMIT = 100
 SEARCH_INDEX_PENDING = 110000
-SEARCH_LIMIT = 25
-SEARCH_MAX_OFFSET = 9975
 
 
 def embed_image_id(message_id: int, url: str) -> int:
@@ -41,14 +41,22 @@ def _embed_data(message: discord.Message) -> list[dict[str, Any]]:
     return result
 
 
+def embed_media_by_id(embeds: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Embed画像をID別にまとめ、同一画像ではプロキシURLのある情報を優先します。"""
+    result: dict[int, dict[str, Any]] = {}
+    for embed in embeds:
+        for key in ("image", "thumbnail"):
+            media = embed.get(key)
+            if media and "attachment_id" in media and media.get("url"):
+                image_id = int(media["attachment_id"])
+                if image_id not in result or not result[image_id].get("proxy_url"):
+                    result[image_id] = media
+    return result
+
+
 def _embed_urls(embeds: list[dict[str, Any]]) -> dict[int, str]:
     """現在のEmbedに残っている画像の取得先を返します。"""
-    return {
-        int(media["attachment_id"]): media.get("proxy_url") or media["url"]
-        for embed in embeds
-        for key in ("image", "thumbnail")
-        if (media := embed.get(key)) and "attachment_id" in media
-    }
+    return {key: media.get("proxy_url") or media["url"] for key, media in embed_media_by_id(embeds).items()}
 
 
 def function(name: str, description: str, properties: dict[str, Any]) -> dict[str, Any]:
@@ -71,25 +79,9 @@ ID = {"type": "string", "description": "Discord ID"}
 FUNCTION_TOOLS = [
     function(
         "search_messages",
-        "サーバー内の投稿をDiscordで検索します。保存期間の制限はありません。条件は組み合わせ可能です。",
-        {
-            "query": {
-                "type": ["string", "null"],
-                "maxLength": SEARCH_QUERY_LIMIT,
-                "description": "本文の検索語。nullで指定なし。",
-            },
-            "channel_id": {"type": ["string", "null"], "description": "対象チャンネル。nullでサーバー全体。"},
-            "author_id": {"type": ["string", "null"], "description": "投稿者ID。nullで指定なし。"},
-            "after": {"type": ["string", "null"], "description": "開始日時(タイムゾーン付きISO 8601)。nullで指定なし。"},
-            "before": {"type": ["string", "null"], "description": "終了日時(タイムゾーン付きISO 8601)。nullで指定なし。"},
-            "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": SEARCH_LIMIT, "description": "nullなら25件。"},
-            "offset": {
-                "type": ["integer", "null"],
-                "minimum": 0,
-                "maximum": SEARCH_MAX_OFFSET,
-                "description": "追加取得位置。nullなら0。",
-            },
-        },
+        "Discordの投稿を検索します。条件は組み合わせ可能で不要な条件はnull。期間制限はありません。"
+        "追加取得は同じ条件のままnext_offsetをoffsetに指定してください。",
+        MessageSearch.tool_properties(),
     ),
     function(
         "get_message",
@@ -147,7 +139,7 @@ FUNCTION_TOOLS = [
                 "type": ["integer", "null"],
                 "minimum": 1,
                 "maximum": MESSAGE_LIMIT,
-                "description": "nullなら20件。最大50件。",
+                "description": f"nullなら{DEFAULT_MESSAGE_LIMIT}件。最大{MESSAGE_LIMIT}件。",
             },
             "before": {"type": ["string", "null"], "description": "追加取得する場合、このメッセージIDより前。"},
         },
@@ -226,6 +218,10 @@ class ConversationTools:
 
         """
         stored = {a.id: a for a in await self.messages.get_attachments([message.id])}
+        return self._snapshot(message, stored)
+
+    def _snapshot(self, message: discord.Message, stored: dict[int, ChatbotStoredAttachment]) -> ConversationMessage:
+        """現在の投稿に、その投稿の保存済み添付解析だけを組み合わせます。"""
         attachments = []
         for attachment in message.attachments:
             kind = "image" if (attachment.content_type or "").startswith("image/") else "file"
@@ -368,36 +364,41 @@ class ConversationTools:
             時系列順の投稿と次回指定できるnext_beforeを含むJSON。添付URLは省きます。
 
         Raises:
-            ValueError: 取得件数が1〜50件の整数でない場合。
+            ValueError: 取得件数が1〜100件の整数でない場合。
 
         """
+        limit = integer_argument(args, "limit", DEFAULT_MESSAGE_LIMIT, 1, MESSAGE_LIMIT)
         channel = await self.channel(int(args["channel_id"]))
-        limit = args.get("limit") if args.get("limit") is not None else 20
-        if type(limit) is not int or not 1 <= limit <= MESSAGE_LIMIT:
-            error_message = "取得件数は1〜50件です。"
-            raise ValueError(error_message)
         before = discord.Object(id=int(args["before"])) if args.get("before") else None
-        messages = [await self.snapshot(m) async for m in channel.history(limit=limit, before=before)]
+        messages = [m async for m in channel.history(limit=limit, before=before)]
+        messages.reverse()
         return json.dumps(
             {
-                "messages": [m.model_dump(exclude={"attachments": {"__all__": {"url"}}}) for m in reversed(messages)],
-                "next_before": str(messages[-1].message_id) if messages else None,
+                "messages": await self._message_data(messages, include_links=False),
+                "next_before": str(messages[0].id) if messages else None,
             },
             ensure_ascii=False,
         )
 
-    async def _message_data(self, message: discord.Message) -> dict[str, Any]:
-        """投稿本文・添付概要・参照リンクを返します。"""
-        snapshot = await self.snapshot(message)
-        data = snapshot.model_dump(exclude={"attachments": {"__all__": {"url"}}})
-        data["url"] = message.jump_url
-        return data
+    async def _message_data(self, messages: list[discord.Message], *, include_links: bool = True) -> list[dict[str, Any]]:
+        """取得済みの投稿の添付解析を一括で読み込み、指定順で本文と概要を返します。"""
+        stored: dict[int, dict[int, ChatbotStoredAttachment]] = defaultdict(dict)
+        for attachment in await self.messages.get_attachments([m.id for m in messages]):
+            stored[attachment.message_id][attachment.id] = attachment
+        results = []
+        for message in messages:
+            snapshot = self._snapshot(message, stored[message.id])
+            data = snapshot.model_dump(exclude={"attachments": {"__all__": {"url"}}})
+            if include_links:
+                data["url"] = message.jump_url
+            results.append(data)
+        return results
 
     async def _message(self, args: dict[str, Any]) -> str:
         """現在閲覧できる指定投稿を直接取得します。"""
         channel = await self.channel(int(args["channel_id"]))
         message = await channel.fetch_message(int(args["message_id"]))
-        return json.dumps(await self._message_data(message), ensure_ascii=False)
+        return json.dumps((await self._message_data([message]))[0], ensure_ascii=False)
 
     async def _context(self, args: dict[str, Any]) -> str:
         """起点とその前後を取得し、時系列順で返します。"""
@@ -411,7 +412,7 @@ class ConversationTools:
         after = [m async for m in channel.history(limit=after_limit, after=anchor, oldest_first=True)] if after_limit else []
         messages = [*reversed(before), anchor, *after]
         return json.dumps(
-            {"anchor_message_id": str(anchor.id), "messages": [await self._message_data(m) for m in messages]},
+            {"anchor_message_id": str(anchor.id), "messages": await self._message_data(messages)},
             ensure_ascii=False,
         )
 
@@ -421,13 +422,9 @@ class ConversationTools:
         インデックス準備中は検索結果なしと区別し、再試行までの秒数を返します。
         ページ末尾は返却件数ではなく検索APIの総件数から判断します。
         """
-        limit = integer_argument(args, "limit", SEARCH_LIMIT, 1, SEARCH_LIMIT)
-        offset = integer_argument(args, "offset", 0, 0, SEARCH_MAX_OFFSET)
-        params: dict[str, Any] = {"limit": limit, "offset": offset, "sort_by": "timestamp", "sort_order": "desc"}
-        params.update(search_filters(args))
-        if args.get("channel_id"):
-            channel = await self.channel(int(args["channel_id"]))
-            params["channel_id"] = [str(channel.id)]
+        params = MessageSearch.model_validate(args).params()
+        for channel_id in params.get("channel_id", []):
+            await self.channel(int(channel_id))
         # discord.pyには検索用公開メソッドがないため、既存の認証・レート制御を使う。
         data = await self.guild._state.http.request(  # noqa: SLF001
             Route("GET", "/guilds/{guild_id}/messages/search", guild_id=self.guild.id), params=params
@@ -449,13 +446,13 @@ class ConversationTools:
                 except (discord.NotFound, discord.Forbidden, ValueError, TypeError):
                     unavailable.add(str(message_id))
                     continue
-                results.append(await self._message_data(message))
-        next_offset = offset + limit
+                results.append(message)
+        next_offset = params["offset"] + params["limit"]
         has_more = next_offset < data["total_results"]
         return json.dumps(
             {
                 "status": "completed",
-                "messages": results,
+                "messages": await self._message_data(results),
                 "total_results": data["total_results"],
                 "next_offset": next_offset if has_more and next_offset <= SEARCH_MAX_OFFSET else None,
                 "pagination_limited": has_more and next_offset > SEARCH_MAX_OFFSET,
@@ -483,7 +480,7 @@ class ConversationTools:
         snapshot = await self.snapshot(message)
         attachment_id = int(args["attachment_id"])
         if attachment_id < 0 and (url := _embed_urls(snapshot.embeds).get(attachment_id)):
-            return [{"type": "input_image", "image_url": url}]
+            return [{"type": "input_image", "image_url": await discord_image_input(url)}]
         attachment = next((a for a in snapshot.attachments if a.attachment_id == attachment_id), None)
         if attachment is None:
             error_message = "添付が削除されたか、指定した投稿に存在しません。"
@@ -535,30 +532,6 @@ class ConversationTools:
             },
             ensure_ascii=False,
         )
-
-
-def search_filters(args: dict[str, Any]) -> dict[str, Any]:
-    """検索条件を検証し、Discord APIのフィルターへ変換します。"""
-    params: dict[str, Any] = {}
-    query = args.get("query")
-    if query is not None:
-        if not isinstance(query, str) or len(query) > SEARCH_QUERY_LIMIT:
-            error_message = "検索語は1024文字以内の文字列です。"
-            raise ValueError(error_message)
-        params["content"] = query
-    if args.get("author_id"):
-        params["author_id"] = [str(int(args["author_id"]))]
-    for key, parameter in (("after", "min_id"), ("before", "max_id")):
-        if args.get(key):
-            value = datetime.datetime.fromisoformat(args[key])
-            if value.utcoffset() is None:
-                error_message = "検索日時にはタイムゾーンを指定してください。"
-                raise ValueError(error_message)
-            params[parameter] = str(discord.utils.time_snowflake(value))
-    if "min_id" in params and "max_id" in params and int(params["min_id"]) >= int(params["max_id"]):
-        error_message = "開始日時は終了日時より前にしてください。"
-        raise ValueError(error_message)
-    return params
 
 
 def integer_argument(args: dict[str, Any], key: str, default: int, minimum: int, maximum: int) -> int:

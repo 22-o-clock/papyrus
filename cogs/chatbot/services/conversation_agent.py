@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
@@ -14,9 +15,11 @@ from cogs.chatbot.models.reply_conversation import ReplyConversation
 from cogs.chatbot.observability import log_chatbot_api_call, record_chatbot_api_result
 from cogs.chatbot.services.conversation_tools import FUNCTION_TOOLS, ConversationTools
 from cogs.chatbot.services.image_generation import ImageGeneration
+from cogs.chatbot.services.web_images import WebImages
 from core.tools.reply_progress import ReplyProgress
 
-COMPACT_THRESHOLD = 30_000
+COMPACT_THRESHOLD = 100_000
+MAX_FUNCTION_CONCURRENCY = 3
 
 
 class ObservedResponsesModel(OpenAIResponsesModel):
@@ -57,7 +60,11 @@ class ObservedResponsesModel(OpenAIResponsesModel):
 
 
 def build_agent_tools(
-    tools: ConversationTools, state: ReplyConversation, message_id: int, images: ImageGeneration | None = None
+    tools: ConversationTools,
+    state: ReplyConversation,
+    message_id: int,
+    images: ImageGeneration | None = None,
+    web_images: WebImages | None = None,
 ) -> list[Tool]:
     """既存の取得処理をSDKのツールへ接続します。
 
@@ -66,17 +73,37 @@ def build_agent_tools(
         state: 結果本文を含めず呼び出し履歴を追記する会話状態。
         message_id: 呼び出しの起点となった投稿ID。
         images: 今回の回答に添付する画像の生成処理。
+        web_images: 今回の回答で共有する画像検索と選択の状態。
 
     Returns:
         Web検索・コード実行と、既存のスキーマを使う関数ツールの一覧。
 
     """
+    # 候補・容量・添付順を更新する画像ツールだけを、同じ回答の中で直列化する。
+    image_lock = asyncio.Lock()
+    image_tools = []
+    if images is not None:
+        image_tools.extend([images.tool(state, message_id), images.edit_tool(state, message_id, tools)])
+    if web_images is not None:
+        image_tools.extend([web_images.tool(state, message_id), web_images.selection_tool(state, message_id)])
     return [
-        *([images.tool(state, message_id), images.edit_tool(state, message_id, tools)] if images is not None else []),
+        *[_serialize_image_tool(tool, image_lock) for tool in image_tools],
         WebSearchTool(),
         CodeInterpreterTool(tool_config={"type": "code_interpreter", "container": {"type": "auto"}}),
         *[_function_tool(definition, tools, state, message_id) for definition in FUNCTION_TOOLS],
     ]
+
+
+def _serialize_image_tool(tool: FunctionTool, lock: asyncio.Lock) -> FunctionTool:
+    """画像ツールの有効条件や引数定義を保ったまま、実行中だけロックします。"""
+    invoke = tool.on_invoke_tool
+
+    async def serialized(context: ToolContext, arguments: str) -> object:
+        async with lock:
+            return await invoke(context, arguments)
+
+    tool.on_invoke_tool = serialized
+    return tool
 
 
 def _function_tool(

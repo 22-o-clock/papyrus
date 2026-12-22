@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import aiohttp
 from PIL import Image
 
-from cogs.chatbot.services.web_image_download import _public_socket, fetch_image
+from cogs.chatbot.services.web_image_download import _public_socket, discord_image_input, fetch_image
 
 IMAGE = "https://example.org/image.jpg"
 THUMBNAIL = "https://example.org/thumb.png"
@@ -27,6 +27,28 @@ def response(status: int, data: bytes) -> AsyncMock:
 
 
 class WebImageDownloadTest(unittest.IsolatedAsyncioTestCase):
+    async def test_discord_proxy_preserves_escaped_query_in_path(self) -> None:
+        """署名対象のパスを再エンコードせず、画像データをモデルへ渡します。"""
+        proxy = "https://images-ext-1.discordapp.net/external/signature/https/example.org/photo%3Fw%3D1200%26h%3D630"
+        with patch.object(aiohttp.ClientSession, "get", return_value=response(200, PNG)) as get:
+            data = await discord_image_input(proxy)
+        if str(get.call_args.args[0]) != proxy or get.call_args.kwargs["allow_redirects"]:
+            self.fail("プロキシのパスが変わったかリダイレクトが有効です")
+        if data != "data:image/png;base64," + base64.b64encode(PNG).decode("ascii"):
+            self.fail("取得した画像データが変化しました")
+
+    async def test_non_proxy_urls_are_not_fetched_locally(self) -> None:
+        """通常の添付URLや似た名前のホストをプロキシとして扱いません。"""
+        with patch.object(aiohttp.ClientSession, "get") as get:
+            for url in (
+                IMAGE,
+                "https://images-ext-1.discordapp.net.example.org/test",
+                "https://cdn.discordapp.com/attachments/a",
+            ):
+                if await discord_image_input(url) != url:
+                    self.fail("プロキシ以外のURLを変更しました")
+            get.assert_not_called()
+
     def test_block_local_or_non_http_endpoints(self) -> None:
         """DNS解決後の接続先が公開HTTPの範囲外なら接続しません。"""
         for ip, port in (

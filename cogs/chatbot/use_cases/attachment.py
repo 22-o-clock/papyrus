@@ -1,14 +1,11 @@
 import asyncio
 from logging import getLogger
-from typing import Any, cast
 
 from openai import AsyncOpenAI
 
-from cogs.chatbot.constants import ATTACHMENT_CONTEXT_MAX_CHARACTERS
-from cogs.chatbot.models import AttachmentAnalysis
-from cogs.chatbot.observability import observe_chatbot_api_call
-from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessageRepository
+from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessageRepository, StoredAttachmentInput
 from cogs.chatbot.responses_api import AttachmentInMemory, ShortTermMemory
+from cogs.chatbot.services.attachment_analysis import analyze_attachment
 from cogs.chatbot.services.model_selection import DEFAULT_MODEL
 
 logger = getLogger(__name__)
@@ -35,105 +32,49 @@ class AttachmentUseCases:
             return "pdf"
         return None
 
-    def schedule(self, message_id: int, attachment_id: int, filename: str, url: str, kind: str) -> None:
+    def schedule(self, attachment: StoredAttachmentInput, *, proxy_url: str | None = None) -> None:
         """添付内容の要約を、投稿処理を待たせずに生成する。"""
         self.update_context(
-            message_id,
+            attachment.message_id,
             AttachmentInMemory(
-                attachment_id=attachment_id,
-                filename=filename,
-                kind=kind,
+                attachment_id=attachment.id,
+                filename=attachment.filename,
+                kind=attachment.kind,
                 analysis_status="pending",
             ),
         )
-        task = asyncio.create_task(self._analyze(message_id, attachment_id, filename, url, kind))
+        task = asyncio.create_task(self._analyze(attachment, proxy_url))
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
-    async def _analyze(self, message_id: int, attachment_id: int, filename: str, url: str, kind: str) -> None:
+    async def _analyze(self, attachment: StoredAttachmentInput, proxy_url: str | None) -> None:
         """画像またはPDFを解析し、短い説明と重要テキストを保存する。"""
-        content_type = "input_image" if kind == "image" else "input_file"
-        content_key = "image_url" if kind == "image" else "file_url"
-        analysis_input = cast(
-            "Any",
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": (
-                                "添付内容をそれぞれ100文字以内で短く要約してください。"
-                                "画像やPDF内で会話の理解に重要な文字情報があれば重要テキストに抜粋し、"
-                                "なければ空文字にしてください。"
-                            ),
-                        },
-                        {"type": content_type, content_key: url},
-                    ],
-                }
-            ],
-        )
         try:
-            response = await observe_chatbot_api_call(
-                "attachment_analysis",
-                DEFAULT_MODEL,
-                AsyncOpenAI().responses.parse(
-                    model=DEFAULT_MODEL,
-                    reasoning={"effort": "medium"},
-                    input=analysis_input,
-                    text_format=AttachmentAnalysis,
-                ),
+            result = await analyze_attachment(
+                AsyncOpenAI(), DEFAULT_MODEL, "attachment_analysis", attachment.kind, attachment.url, proxy_url=proxy_url
             )
+            if result is None:
+                logger.warning("Failed to parse chatbot attachment analysis (attachment_id=%s)", attachment.id)
         except Exception:
-            logger.exception("Failed to analyze chatbot attachment (attachment_id=%s)", attachment_id)
-            await self._save_failure(message_id, attachment_id, filename, kind)
-            return
-        if response.output_parsed is None:
-            logger.warning("Failed to parse chatbot attachment analysis (attachment_id=%s)", attachment_id)
-            await self._save_failure(message_id, attachment_id, filename, kind)
-            return
-
-        summary = self.truncate_context(response.output_parsed.summary)
-        important_text = self.truncate_context(response.output_parsed.important_text)
+            logger.exception("Failed to analyze chatbot attachment (attachment_id=%s)", attachment.id)
+            result = None
+        status = "completed" if result is not None else "failed"
+        summary = result.summary if result is not None else None
+        important_text = result.important_text if result is not None else None
         await self._message_repository.save_attachment_analysis(
-            attachment_id,
-            summary=summary,
-            important_text=important_text,
-            status="completed",
+            attachment.id, summary=summary, important_text=important_text, status=status
         )
         self.update_context(
-            message_id,
+            attachment.message_id,
             AttachmentInMemory(
-                attachment_id=attachment_id,
-                filename=filename,
-                kind=kind,
-                analysis_status="completed",
+                attachment_id=attachment.id,
+                filename=attachment.filename,
+                kind=attachment.kind,
+                analysis_status=status,
                 summary=summary,
                 important_text=important_text,
             ),
         )
-
-    async def _save_failure(self, message_id: int, attachment_id: int, filename: str, kind: str) -> None:
-        """解析失敗をDBと稼働中の短期文脈へ反映する。"""
-        await self._message_repository.save_attachment_analysis(
-            attachment_id,
-            summary=None,
-            important_text=None,
-            status="failed",
-        )
-        self.update_context(
-            message_id,
-            AttachmentInMemory(
-                attachment_id=attachment_id,
-                filename=filename,
-                kind=kind,
-                analysis_status="failed",
-            ),
-        )
-
-    def truncate_context(self, text: str | None) -> str | None:
-        """添付の解析結果を会話文脈用の上限以内に収める。"""
-        return None if text is None else text[:ATTACHMENT_CONTEXT_MAX_CHARACTERS]
 
     def update_context(self, message_id: int, attachment: AttachmentInMemory) -> None:
         """解析結果を稼働中の全短期記憶へ反映する。"""

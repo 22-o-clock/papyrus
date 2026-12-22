@@ -11,6 +11,7 @@ import discord
 from discord import Message
 
 from cogs.chatbot import observability
+from cogs.chatbot.repositories.short_term_message import StoredAttachmentInput
 from cogs.chatbot.responses_api import (
     MEMORY_DOCUMENT_SHORTEN_INSTRUCTIONS,
     MEMORY_DOCUMENT_UPDATE_INSTRUCTIONS,
@@ -339,15 +340,19 @@ class AttachmentModelConfigTest(unittest.IsolatedAsyncioTestCase):
     async def test_analyzes_and_records_attachments_with_sol(self) -> None:
         """解析と利用量のモデルを一致させます。"""
         tasks: set[asyncio.Task[None]] = set()
-        use_cases = AttachmentUseCases(AsyncMock(), {}, tasks)
-        responses = ConfigRecordingResponses(SimpleNamespace(summary="test", important_text=""))
+        messages = AsyncMock()
+        use_cases = AttachmentUseCases(messages, {}, tasks)
+        responses = ConfigRecordingResponses(SimpleNamespace(summary="要" * 301, important_text="重" * 501))
         repository = AsyncMock()
         with (
             patch("cogs.chatbot.use_cases.attachment.AsyncOpenAI", return_value=SimpleNamespace(responses=responses)),
             patch.object(observability, "_usage_repository", repository),
         ):
-            use_cases.schedule(1, 2, "image.png", "https://example.com/image.png", "image")
+            use_cases.schedule(StoredAttachmentInput(2, 1, "https://example.com/image.png", "image.png", "image/png", "image"))
             await asyncio.gather(*tasks)
+        messages.save_attachment_analysis.assert_awaited_once_with(
+            2, summary="要" * 300, important_text="重" * 500, status="completed"
+        )
         if responses.calls[0]["model"] != "gpt-6.2-sol" or responses.calls[0]["reasoning"] != {"effort": "medium"}:
             self.fail("添付解析のモデルまたは推論強度が一致しません")
         if repository.add.await_args.args[0].model != "gpt-6.2-sol":
