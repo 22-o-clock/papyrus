@@ -14,26 +14,66 @@ class DiscordLinkTest(unittest.TestCase):
 
     def test_reply_with_multiple_quotes_and_emoji(self) -> None:
         text = f"同点：[A B「感想」]({POST}) ／ [太郎「最高‼️😋」]({OTHER})"
-        expected = f"同点： A B「感想」 [発言を見る]({POST}) ／ 太郎「最高‼️😋」 [発言を見る]({OTHER})"
+        expected = f"同点：[A B「感想」]({POST}) ／ [太郎「最高]({OTHER})‼️😋[」]({OTHER})"
         self.assertEqual(split_discord_response(text), [expected])
         self.assertEqual(normalize_links(expected), expected)
 
     def test_adjacent_japanese_and_links(self) -> None:
-        actual = normalize_links(f"詳細は[本文]({POST})[続き]({OTHER})です。")
-        self.assertEqual(actual, f"詳細は [本文]({POST}) [続き]({OTHER}) です。")
-        self.assertEqual(normalize_links(actual), actual)
+        text = f"詳細は[本文]({POST})[続き]({OTHER})です。"
+        self.assertEqual(normalize_links(text), text)
 
-    def test_special_labels_and_destinations(self) -> None:
-        for label, url, short in (
-            ("**注目**", "https://discord.com/channels/1/2", "チャンネルを開く"),
-            ("太郎「**感想**」", POST, "発言を見る"),
-            ("案内[補足]", "https://example.org/a?q=1&b=2#section", "example.org"),
-            ("商品📝", "https://cdn.discordapp.com/attachments/1/2/test_2.csv?ex=1", "test_2.csv"),
+    def test_mobile_compatible_labels_are_preserved(self) -> None:
+        for label in (
+            "太郎「感想」",
+            "集計表『金額』",
+            "案内[補足]",
+            "集計表の**金額**",
+            "集計表の*金額*",
+            "集計表の__金額__",
+            "集計表の~~金額~~",
+            "集計表の||金額||",
+            "集計表の`金額`",
+            r"集計表\金額",
+            "集計表<金額>",
+            "集計表の\n合計金額",
+            "あ" * 48,
+            "あ" * 49,
+            "© 2026 ABC™",
         ):
-            with self.subTest(url=url):
-                actual = normalize_links(f"[{label}]({url})")
-                self.assertEqual(actual, f"{label} [{short}]({url})")
-                self.assertEqual(normalize_links(actual), actual)
+            with self.subTest(label=label):
+                text = f"対象は[{label}]({POST})です。"
+                self.assertEqual(normalize_links(text), text)
+
+    def test_links_each_text_run_around_emoji(self) -> None:
+        for emoji in ("🍎", "🍎🍊", "👍🏽", "☝🏽", "👨‍👩‍👧‍👦", "🇯🇵", "1️⃣", "*️⃣", "❤️", "<:apple:12>", "<a:orange:34>"):
+            with self.subTest(emoji=emoji):
+                source = f"[{emoji}前{emoji}中 {emoji} 後{emoji}]({POST})"
+                expected = f"{emoji}[前]({POST}){emoji}[中]({POST}) {emoji} [後]({POST}){emoji}"
+                self.assertEqual(normalize_links(source), expected)
+                self.assertEqual(normalize_links(expected), expected)
+
+    def test_emoji_inside_markup(self) -> None:
+        for label, expected in (
+            ("[前🍎後]", rf"[\[前]({POST})🍎[後\]]({POST})"),
+            ("**前🍎後**", f"**[前]({POST})🍎[後]({POST})**"),
+            ("||前🍎後||", f"||[前]({POST})🍎[後]({POST})||"),
+            ("`前🍎後`", f"[`前`]({POST})🍎[`後`]({POST})"),
+            ("🍎🍊", f"🍎🍊 <{POST}>"),
+            ("**🍎**", f"**🍎** <{POST}>"),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(normalize_links(f"[{label}]({POST})"), expected)
+                self.assertEqual(normalize_links(expected), expected)
+
+    def test_url_in_label_is_only_removed_for_exact_matches(self) -> None:
+        for label in (f"元投稿 {POST}", f"<{POST}> 元投稿"):
+            with self.subTest(label=label):
+                self.assertEqual(normalize_links(f"[{label}]({POST})"), f"[元投稿]({POST})")
+        self.assertEqual(normalize_links(f"[元投稿 {OTHER}]({POST})"), f"元投稿 {OTHER} → <{POST}>")
+        self.assertEqual(normalize_links(f"[{POST}0]({POST})"), f"{POST}0 → <{POST}>")
+        self.assertEqual(normalize_links(f"[🍎元 {POST}]({POST})"), f"🍎[元]({POST})")
+        target = "<https://example.com/a?x=1&y=2#part>"
+        self.assertEqual(normalize_links(f"[前🍎後]({target})"), f"[前]({target})🍎[後]({target})")
 
     def test_normal_links_escapes_and_code_are_unchanged(self) -> None:
         for text in (
@@ -57,7 +97,7 @@ class DiscordLinkTest(unittest.TestCase):
 
     def test_logs_counts_without_message_or_url(self) -> None:
         with self.assertLogs("cogs.chatbot.services.discord_markdown", level="INFO") as logs:
-            normalize_links(f"[「非公開」]({POST}) [資料]({OTHER}")
+            normalize_links(f"[「非公開🍎」]({POST}) [資料]({OTHER}")
         self.assertIn("normalized=2 fallback=1", logs.output[0])
         self.assertNotIn("非公開", logs.output[0])
         self.assertNotIn("discord.com", logs.output[0])
@@ -66,8 +106,8 @@ class DiscordLinkTest(unittest.TestCase):
 class DiscordSplitTest(unittest.TestCase):
     """改行優先の長文分割と分割禁止の書式を検証します。"""
 
-    def test_normalization_and_split_preserve_each_destination_once(self) -> None:
-        """引用を外に移してリンク長が変わっても、分割後にURLや文字を失いません。"""
+    def test_split_keeps_every_link_around_emoji(self) -> None:
+        """絵文字の前後にリンクを追加した後も、境界で文字やURLを失いません。"""
         source = f"同点：[太郎「テスト」]({POST}) ／ [A B「感想😋」]({OTHER})"
         expected = normalize_links(source)
         limit = DISCORD_RESPONSE_CHUNK_LENGTH
@@ -76,8 +116,8 @@ class DiscordSplitTest(unittest.TestCase):
                 prefix = "あ" * (limit - offset)
                 chunks = split_discord_response(prefix + source)
                 self.assertEqual("".join(chunks), prefix + expected)
-                for url in (POST, OTHER):
-                    self.assertEqual(sum(part.count(f"[発言を見る]({url})") for part in chunks), 1)
+                for link in (f"[太郎「テスト」]({POST})", f"[A B「感想]({OTHER})", f"[」]({OTHER})"):
+                    self.assertEqual(sum(part.count(link) for part in chunks), 1)
 
     def test_each_atomic_element_can_move_to_the_next_post(self) -> None:
         for token in (

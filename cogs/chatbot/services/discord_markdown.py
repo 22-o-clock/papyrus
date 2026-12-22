@@ -21,10 +21,12 @@ _TOKENS = regex.compile(
     r"""(?:[ \t]+["'][^"'\n]*["'](?=\)))?(?P<end>\)|(?=\s|$)))"""
     r"|(?P<url><(?i:https?://)[^\s<>]++>|(?i:https?://)[^\s<>`]+)"
 )
-_COMPLEX_LABEL = regex.compile(r"[\[\]「」『』*`~|\\<>\n\r]|\p{Extended_Pictographic}|__|https?://")
-_MESSAGE_PATH = regex.compile(r"/channels/(?:\d+|@me)/\d+(/\d+)?/?")
-_DISCORD_HOSTS = {"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"}
-_MAX_LABEL_LENGTH = 48
+# 国旗・肌色・ZWJを含む絵文字を1文字として扱い、通常の数字や記号は分割しない。
+_EMOJI = regex.compile(
+    r"(<a?:\w+:\d+>|(?=\p{Emoji_Presentation}(?!\ufe0e)"
+    r"|\p{Extended_Pictographic}[\ufe0f\u200d\p{Emoji_Modifier}]|[0-9#*]\ufe0f?\u20e3)\X)"
+)
+_LABEL_URL = regex.compile(r"<(?i:https?://)[^\s<>]+>|(?i:https?://)[^\s<>]+")
 
 
 @dataclass
@@ -35,42 +37,52 @@ class FormatStats:
     fallback: int = 0
 
 
-def _short_label(url: str) -> str | None:
-    """URLを書き換えずに、リンク先を示す短い表示名を選びます。"""
-    try:
-        parsed = urlsplit(url)
-        host = parsed.hostname
-    except ValueError:
-        return None
-    if not host or parsed.username is not None:
-        return None
-    if host in _DISCORD_HOSTS and (path := _MESSAGE_PATH.fullmatch(parsed.path)):
-        return "発言を見る" if path[1] else "チャンネルを開く"
-    if host in {"cdn.discordapp.com", "media.discordapp.net"} and parsed.path.startswith("/attachments/"):
-        return parsed.path.rsplit("/", 1)[-1] or "添付ファイル"
-    return host
+def _deduplicate_url(label: str, url: str) -> str | None:
+    """表示名からリンク先と完全に同じURLだけを除き、別のURLがあればNoneを返します。"""
+    parts = []
+    cursor = 0
+    for match in _LABEL_URL.finditer(label):
+        if match[0].removeprefix("<").removesuffix(">") != url:
+            return None
+        parts.append(label[cursor : match.start()])
+        cursor = match.end()
+    if not cursor:
+        return label
+    parts.append(label[cursor:])
+    return "".join(parts).strip()
 
 
-def _simple(label: str) -> bool:
-    """リンク内で別の書式として解釈されにくい表示名か判定します。"""
-    return bool(label) and len(label) <= _MAX_LABEL_LENGTH and not _COMPLEX_LABEL.search(label)
+def _text_link(text: str, target: str, code: str = "") -> str:
+    """絵文字の両側にある空白をそのまま残し、文字のある範囲だけをリンクにします。"""
+    inner = text.strip()
+    if not inner:
+        return text
+    # 絵文字の前後で分かれた角括弧や末尾のバックスラッシュがリンクを壊さないようにする。
+    escaped = regex.sub(r"\\.(*SKIP)(*F)|[\[\]]|\\$", r"\\\g<0>", inner)
+    return text.replace(inner, f"[{code}{escaped}{code}]({target})", 1)
 
 
 def _link(label: str, target: str, end: str, stats: FormatStats) -> str:
-    """複雑な表示名を本文へ移し、解釈が曖昧な場合はURL自体を表示します。"""
-    label = label[1:-1].strip()
+    """リンク名の範囲を保ち、絵文字を挟む文字列を同じリンク先に分けます。"""
+    label = label[1:-1]
     url = target.removeprefix("<").removesuffix(">")
-    short = _short_label(url)
-    prefix = f"{label} " if label and label != url else ""
-    if not end or not short or label == url or "(" in url or ")" in url:
+    cleaned = _deduplicate_url(label, url)
+    if cleaned is None:
         stats.fallback += 1
-        return f"{prefix}<{url}>"
-    if _simple(label):
-        return f"[{label}]({target})"
-    if not _simple(short):
-        stats.fallback += 1
-        return f"{prefix}<{url}>"
-    return f"{prefix}[{short}]({target})"
+        return f"{label} → <{url}>"
+    try:
+        parsed = urlsplit(url)
+        valid = parsed.hostname and parsed.username is None
+    except ValueError:
+        valid = False
+    if end and valid and "(" not in url and ")" not in url and cleaned.strip():
+        if not _EMOJI.search(cleaned):
+            return f"[{cleaned}]({target})"
+        linked = _link_around_emoji(cleaned, target)
+        if f"]({target})" in linked:
+            return linked
+    stats.fallback += 1
+    return f"{cleaned} <{url}>" if cleaned.strip() else f"<{url}>"
 
 
 def normalize_links(content: str) -> str:
@@ -83,17 +95,10 @@ def normalize_links(content: str) -> str:
     for match in _TOKENS.finditer(content, timeout=0.5):
         if match.lastgroup != "link":
             continue
-        before = content[cursor : match.start()]
-        after = content[match.end() : match.end() + 1]
         replacement = _link(match["label"], match["target"], match["end"], stats)
-        # **[参照](...)** などの開始・終了記号の内側には空白を入れない。
-        if before and not before[-1].isspace() and before[-1] not in "*_~|":
-            replacement = " " + replacement
-        if after and not after.isspace() and after not in "*_~|":
-            replacement += " "
         if replacement != match[0]:
             stats.normalized += 1
-        parts.extend((before, replacement))
+        parts.extend((content[cursor : match.start()], replacement))
         cursor = match.end()
     parts.append(content[cursor:])
     if stats.normalized:
@@ -106,7 +111,7 @@ class CannotSplitError(ValueError):
 
 
 # 同一記号を入れ子にせず、対応が取れた装飾だけをまとめる。
-_MARKERS = regex.compile(r"\*{1,3}|_{1,3}|~~|\|\|")
+_MARKERS = regex.compile(r"\*{1,3}(?!\ufe0f?\u20e3)|_{1,3}|~~|\|\|")
 _GRAPHEME = regex.compile(r"\X")
 _FENCE_LENGTH = 3
 
@@ -191,6 +196,31 @@ def _group(text: str) -> list[_Span]:
                 stack.append((marker, len(result)))
         result.append(token)
     return result
+
+
+def _link_runs(text: str, target: str, code: str = "") -> str:
+    """絵文字を区切りとして保持し、間の文字列ごとに同じリンクを設定します。"""
+    return "".join(_text_link(part, target, code) if i % 2 == 0 else part for i, part in enumerate(_EMOJI.split(text)))
+
+
+def _link_around_emoji(label: str, target: str) -> str:
+    """装飾をまたぐときはその内側で分割し、絵文字の並びを維持します。"""
+    parts = []
+    pending = []
+    for span in _group(label):
+        if span.kind not in {"style", "code"} or not _EMOJI.search(span.text):
+            pending.append(span.text)
+            continue
+        parts.append(_link_runs("".join(pending), target))
+        pending.clear()
+        marker = span.marker
+        inner = span.text[len(marker) : -len(marker)]
+        if span.kind == "style":
+            parts.append(marker + _link_around_emoji(inner, target) + marker)
+        else:
+            parts.append(_link_runs(inner, target, marker))
+    parts.append(_link_runs("".join(pending), target))
+    return "".join(parts)
 
 
 def _size(text: str) -> int:
