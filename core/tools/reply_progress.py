@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from logging import getLogger
 
 import discord
@@ -62,7 +62,10 @@ class ReplyProgress:
 
     @asynccontextmanager
     async def monitor(self) -> AsyncGenerator[None]:
-        """短い応答は入力中表示だけにし、回答の送信前に進捗の更新を止めます。"""
+        """入力中表示を一度送り、時間のかかる回答は進捗の投稿に切り替えます。"""
+        # 1回の入力中表示は10秒有効。5秒後の進捗投稿と自動更新が重ならないようにする。
+        with suppress(discord.HTTPException):
+            await self.target.channel.typing()
         done = asyncio.Event()
         worker = asyncio.create_task(self._show(done))
         try:
@@ -92,6 +95,10 @@ class ReplyProgress:
                 previous = label
             except discord.HTTPException:
                 logger.warning("Failed to display reply progress (message_id=%s)", self.target.id)
+                if self.message is None and not done.is_set():
+                    with suppress(discord.HTTPException):
+                        async with self.target.channel.typing():
+                            await done.wait()
                 return
 
     async def finish_error(self, text: str) -> bool:

@@ -15,6 +15,7 @@ class ReplyProgressTest(IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         self.target = Mock(spec=discord.Message)
+        self.target.channel.typing = AsyncMock()
         self.status = Mock(spec=discord.Message)
         self.target.reply = AsyncMock(return_value=self.status)
         self.status.edit = AsyncMock(return_value=self.status)
@@ -25,6 +26,7 @@ class ReplyProgressTest(IsolatedAsyncioTestCase):
         async with self.progress.monitor():
             self.progress.update(SimpleNamespace(type="response.created"))
         self.target.reply.assert_not_awaited()
+        self.target.channel.typing.assert_awaited_once()
         await reply_with_split_response(self.target, "回答", progress=self.progress)
         self.target.reply.assert_awaited_once()
         self.status.edit.assert_not_awaited()
@@ -50,6 +52,7 @@ class ReplyProgressTest(IsolatedAsyncioTestCase):
                 await asyncio.wait_for(sent.wait(), 2)
                 self.progress.update(SimpleNamespace(type="response.output_text.delta", delta="private"))
                 await asyncio.wait_for(edited.wait(), 2)
+                self.target.channel.typing.assert_called_once_with()
         self.target.reply.assert_awaited_once()
         post_call = self.target.reply.await_args_list[0]
         if post_call.args != (SEARCHING,) or post_call.kwargs["allowed_mentions"].to_dict()["parse"]:
@@ -63,6 +66,21 @@ class ReplyProgressTest(IsolatedAsyncioTestCase):
         if result != [self.status] or self.status.edit.await_args.kwargs["attachments"] != [photo] or self.progress.message:
             self.fail("進捗が画像付きの回答に置き換わりませんでした")
         self.target.reply.assert_awaited_once()
+
+    async def test_typing_continues_only_if_initial_post_fails(self) -> None:
+        """最初の進捗を投稿できない場合は回答準備の終了まで入力中表示を更新します。"""
+        started = asyncio.Event()
+        typing = AsyncMock()
+        typing.__aenter__.side_effect = started.set
+        initial = AsyncMock()
+        self.target.channel.typing = Mock(side_effect=[initial(), typing])
+        self.target.reply.side_effect = discord.Forbidden(Mock(status=403), "denied")
+        with patch("core.tools.reply_progress.INITIAL_DELAY", 0.001), self.assertLogs("core.tools.reply_progress", "WARNING"):
+            async with self.progress.monitor():
+                await asyncio.wait_for(started.wait(), 2)
+                typing.__aexit__.assert_not_awaited()
+        initial.assert_awaited_once()
+        typing.__aexit__.assert_awaited_once()
 
     async def test_image_search_and_error(self) -> None:
         """ツール名だけを使い、処理に失敗したら進捗表示を終了します。"""

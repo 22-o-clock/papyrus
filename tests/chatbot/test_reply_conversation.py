@@ -116,9 +116,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         self.client = SimpleNamespace(responses=self.responses)
         self.engine = ReplyConversationUseCases(cast("Any", self.client), cast("Any", self.repository))  # type: ignore[arg-type]
         self.typing = AsyncMock()
-        self.incoming = SimpleNamespace(
-            id=3, channel=SimpleNamespace(id=10, name="general", typing=Mock(return_value=self.typing))
-        )
+        self.incoming = SimpleNamespace(id=3, channel=SimpleNamespace(id=10, name="general", typing=self.typing))
         self.tools: Any = SimpleNamespace(
             snapshot=AsyncMock(),
             channel=AsyncMock(),
@@ -211,10 +209,10 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-    async def test_typing_stops_before_sending_and_persisting_reply(self) -> None:
+    async def test_typing_sent_once_before_generation(self) -> None:
+        """回答の準備を始める前に入力中表示を一度だけ送ります。"""
         events = []
-        self.typing.__aenter__.side_effect = lambda: events.append("typing_start")
-        self.typing.__aexit__.side_effect = lambda *_: events.append("typing_stop")
+        self.typing.side_effect = lambda: events.append("typing")
         self.repository.messages[3] = message(3)
         self.tools.snapshot.return_value = message(4, 3, assistant=True)
 
@@ -229,7 +227,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         self.responses.create.side_effect = generate
         with patch("cogs.chatbot.use_cases.reply_conversation.reply_with_split_response", new=send):
             await self.engine.respond(self.incoming, self.tools, None)
-        ensure(events == ["typing_start", "generate", "typing_stop", "send"])
+        ensure(events == ["typing", "generate", "send"])
         ensure(self.repository.turns[4].response_id == "resp_new")
 
     def test_user_input_separates_body_metadata_and_media(self) -> None:
@@ -306,7 +304,8 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             result = str(await tools.execute("get_attachment", arguments))
             ensure("上限" in result and "fresh" not in result)
 
-    async def test_typing_stops_when_generation_fails(self) -> None:
+    async def test_typing_not_repeated_when_generation_fails(self) -> None:
+        """生成に失敗しても入力中表示を繰り返しません。"""
         self.repository.messages[3] = message(3)
         self.responses.create.side_effect = ValueError("generation failed")
         try:
@@ -315,7 +314,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             pass
         else:
             self.fail("Generation should fail")
-        self.typing.__aexit__.assert_awaited_once()
+        self.typing.assert_awaited_once()
 
     async def test_follows_only_ancestors_and_preserves_original_text(self) -> None:
         self.repository.messages = {1: message(1), 2: message(2, 1), 3: message(3, 1)}

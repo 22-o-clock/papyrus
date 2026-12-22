@@ -117,7 +117,7 @@ class ReplyConversationUseCases:
         """
         progress = progress or ReplyProgress(message)
         try:
-            async with message.channel.typing(), progress.monitor():
+            async with progress.monitor():
                 state, response = await self._prepare_response(message, tools, profile, progress)
             return await self._deliver(message, tools, state, response, progress)
         except asyncio.CancelledError:
