@@ -107,7 +107,7 @@ async def reply_with_split_response(
 
     """
     with _prepare_text(content) as (chunks, extra_files):
-        # 検索画像は最大3件、各8 MiB以下で必ず先頭の送信に収める。
+        # 選択時に1投稿分の件数・容量を確認した検索画像を先頭の返信にまとめる。
         batch_files = [*files, *extra_files] if photos else [*extra_files, *files]
         return await _reply_batches(target, chunks, batch_files, progress, photos)
 

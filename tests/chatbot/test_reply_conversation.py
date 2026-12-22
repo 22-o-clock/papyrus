@@ -25,7 +25,7 @@ from cogs.chatbot.models.reply_conversation import ConversationAttachment, Conve
 from cogs.chatbot.services.conversation_agent import build_agent_tools
 from cogs.chatbot.services.conversation_tools import ConversationTools
 from cogs.chatbot.services.web_image_download import DownloadedImage
-from cogs.chatbot.services.web_images import MAX_CANDIDATES, WebImages
+from cogs.chatbot.services.web_images import WebImages
 from cogs.chatbot.use_cases.reply_conversation import ReplyConversationUseCases
 
 
@@ -524,7 +524,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             type="function_call",
             call_id="call_search",
             name="search_web_images",
-            arguments='{"query":"東京タワー","count":3}',
+            arguments='{"query":"東京タワー","candidate_count":8}',
         )
         photo = {
             "type": "image_result",
@@ -622,8 +622,11 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         search_request = self.responses.create.await_args_list[1].kwargs
         ensure(search_request["input"] == "東京タワー" and search_request["store"] is False)
         ensure(search_request["include"] == ["web_search_call.results"])
-        ensure(search_request["tools"][0]["image_settings"]["max_results"] == MAX_CANDIDATES)
-        ensure(download.await_count == MAX_CANDIDATES)
+        ensure(search_request["tools"][0]["image_settings"]["max_results"] == json.loads(call.arguments)["candidate_count"])
+        ensure(
+            [args.args[0][0] for args in download.await_args_list]
+            == [f"https://example.org/{photo}.jpg" for photo in ("a", "b", "c", "copy", "d", "extra")]
+        )
         increments = [item.args[0] for item in usage.await_args_list]
         ensure(
             [item.operation for item in increments]
@@ -667,8 +670,8 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         photos = WebImages(cast("Any", self.client), 1024)
         tool = photos.tool(ReplyConversation(), 3)
         with patch("cogs.chatbot.services.web_images.fetch_image", return_value=None):
-            output = await tool.on_invoke_tool(cast("Any", None), '{"query":"塔","count":1}')
-        ensure(json.loads(output) == {"requested": 1, "image_results": []})
+            output = await tool.on_invoke_tool(cast("Any", None), '{"query":"塔","candidate_count":1}')
+        ensure(json.loads(output)["image_results"] == [] and "blocked" not in output)
         ensure(not photos.files and not photos.links)
 
     async def test_selection_rejects_unknown_ids_and_allows_no_match(self) -> None:
@@ -679,9 +682,9 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         self.responses.create.return_value = self._single_photo_response()
         image = DownloadedImage(b"photo", "png", "https://example.org/x.jpg", "data:image/jpeg;base64,AA==")
         with patch("cogs.chatbot.services.web_images.fetch_image", return_value=image):
-            await photos.tool(state, 3).on_invoke_tool(cast("Any", None), '{"query":"塔","count":2}')
+            await photos.tool(state, 3).on_invoke_tool(cast("Any", None), '{"query":"塔","candidate_count":2}')
         ensure(photos.pending and not photos.files and not photos.links)
-        for ids in ([2], [1, 1], [True], [1, 0], ["1"]):
+        for ids in ([2], [1, 1]):
             await choose.on_invoke_tool(cast("Any", None), json.dumps({"candidate_ids": ids}))
             ensure(photos.pending and not photos.files and not photos.links)
         result = await choose.on_invoke_tool(cast("Any", None), '{"candidate_ids":[]}')
@@ -699,7 +702,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             type="function_call",
             call_id="call_search",
             name="search_web_images",
-            arguments='{"query":"塔","count":1}',
+            arguments='{"query":"塔","candidate_count":1}',
         )
         self.responses.create.side_effect = [
             Response.model_construct(id="resp_call", usage=None, output=[call]),

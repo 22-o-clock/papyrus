@@ -23,6 +23,8 @@ OpenAI API callを追加・変更する場合は、機能の実装と同じ変�
 - 未反映の他チャンネル情報をFunction Callingで取得した後の再生成は
   `draft_generation_pending_memory_followup` として通常の `draft_generation` から分けて計測する。
 - Web画像検索は `web_image_search` に検索回数とトークン使用量を記録する。
+  1回答ごとに要求候補数と試行回数をAPI呼び出し前に制限する。失敗や空振りでも使用済みの枠を戻さない。
+  候補件数と課金対象の検索回数は別々に扱い、金額はAPIの応答に含まれる検索回数から計算する。
   候補の画像を確認して選ぶ処理と選択後の回答生成は、それぞれ `reply_generation` のAPI応答ごとに計測する。
   画像入力は応答の入力トークンに含まれるため、画像生成のリクエストには加算しない。
 - DEBUGログでは、operation、モデル、input、cached input、cache write、output、reasoning、totalの各token数と、
