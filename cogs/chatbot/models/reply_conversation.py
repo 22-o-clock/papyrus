@@ -3,6 +3,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from cogs.chatbot.services.model_selection import DEFAULT_MODEL
+
 
 class ConversationAttachment(BaseModel):
     """添付の取得先と、再構成時に残す解析済みテキストを保持します。"""
@@ -62,7 +64,7 @@ class ReplyConversation(BaseModel):
     """返信経路ごとの継続点、要約、結果を含まないツール呼び出し履歴を保持します。"""
 
     response_id: str | None = None
-    model: str = "gpt-6-luna"
+    model: str = DEFAULT_MODEL
     messages: list[ConversationMessage] = Field(default_factory=list)
     summary: str = ""
     calls: list[dict[str, Any]] = Field(default_factory=list)

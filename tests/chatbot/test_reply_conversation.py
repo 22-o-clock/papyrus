@@ -313,7 +313,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             await self.engine.respond(self.incoming, self.tools, None)  # type: ignore[arg-type]
         params = self.responses.create.call_args.kwargs
         ensure(params["previous_response_id"] == "resp_old")
-        ensure(params["model"] == "gpt-6.1-sol")
+        ensure(params["model"] == "gpt-6.2-sol")
         ensure(params["context_management"] == [{"type": "compaction", "compact_threshold": 30_000}])
         self.responses.input_tokens.count.assert_not_awaited()
         ensure(len(params["input"]) == 1)
@@ -345,6 +345,8 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         ):
             await self.engine.respond(self.incoming, self.tools, None)
         params = self.responses.create.call_args.kwargs
+        ensure(params["model"] == "gpt-6.2-sol")
+        ensure(params["reasoning"].effort == "medium")
         ensure(not isinstance(params.get("previous_response_id"), str))
         expected_message_count = 3
         ensure(len(params["input"]) == expected_message_count)

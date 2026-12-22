@@ -255,6 +255,9 @@ class ApiUsageAggregationTest(TestCase):
         )
         row.usage_date = datetime.date(2026, 10, 21)
         ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("0.185"))
+        row.model = "gpt-6.2-sol"
+        row.usage_date = datetime.date(2026, 12, 22)
+        ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("0.185"))
 
     def test_gpt_6_1_sol_long_context_cost(self) -> None:
         """長文料金とキャッシュの内訳を確認します。"""
@@ -271,6 +274,9 @@ class ApiUsageAggregationTest(TestCase):
             long_context_output_tokens=10_000,
         )
         row.usage_date = datetime.date(2026, 10, 21)
+        ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("1.07"))
+        row.model = "gpt-6.2-sol"
+        row.usage_date = datetime.date(2026, 12, 22)
         ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("1.07"))
 
     def test_image_generation_cost_uses_text_input_and_image_output(self) -> None:
@@ -524,7 +530,7 @@ class ApiUsageObservationTest(IsolatedAsyncioTestCase):
             patch.object(observability, "_usage_repository", repository),
             self.assertLogs("cogs.chatbot.observability", level="DEBUG") as captured_logs,
         ):
-            result = await observability.observe_chatbot_api_call("reply_generation", "gpt-6.1-sol", request())
+            result = await observability.observe_chatbot_api_call("reply_generation", "gpt-6.2-sol", request())
 
         ensure(result is response)
         increment = repository.add.await_args.args[0]

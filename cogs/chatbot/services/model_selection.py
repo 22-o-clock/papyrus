@@ -1,8 +1,9 @@
-DEFAULT_MODEL = "gpt-6-luna"
-CUSTOM_PROFILE_MODELS = {"system_default", DEFAULT_MODEL, "gpt-6.1-sol"}
+DEFAULT_MODEL = "gpt-6.2-sol"
+CUSTOM_PROFILE_MODELS = {"system_default", DEFAULT_MODEL, "gpt-6-luna"}
 LEGACY_MODEL_ALIASES = {
-    "gpt-5.6-luna": DEFAULT_MODEL,
-    "gpt-5.6-terra": "gpt-6.1-sol",
+    "gpt-5.6-luna": "gpt-6-luna",
+    "gpt-5.6-terra": DEFAULT_MODEL,
+    "gpt-6.1-sol": DEFAULT_MODEL,
 }
 
 

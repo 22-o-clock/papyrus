@@ -17,13 +17,13 @@ from .constants import (
 )
 from .observability import observe_chatbot_api_call
 from .prompt import load_prompt
+from .services.model_selection import DEFAULT_MODEL
 from .services.prompt_context import omit_empty_values
 
 logger = getLogger(__name__)
 
 MEMORY_DOCUMENT_UPDATE_INSTRUCTIONS = load_prompt("long_term_memory_update.md")
 MEMORY_DOCUMENT_SHORTEN_INSTRUCTIONS = load_prompt("long_term_memory_shorten.md")
-MEMORY_DOCUMENT_UPDATE_MODEL = "gpt-6-luna"
 LOCAL_TIMEZONE = dateutil.tz.gettz("Asia/Tokyo")
 
 
@@ -456,9 +456,9 @@ class MemoryDocumentUpdater:
         item_count = len(channel_conversations) if isinstance(channel_conversations, list) else 1
         response = await observe_chatbot_api_call(
             operation,
-            MEMORY_DOCUMENT_UPDATE_MODEL,
+            DEFAULT_MODEL,
             self.client.responses.parse(
-                model=MEMORY_DOCUMENT_UPDATE_MODEL,
+                model=DEFAULT_MODEL,
                 reasoning={"effort": "medium"},
                 instructions=MEMORY_DOCUMENT_UPDATE_INSTRUCTIONS,
                 input=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
@@ -479,9 +479,9 @@ class MemoryDocumentUpdater:
         item_count = len(documents) if isinstance(documents, list) else 1
         response = await observe_chatbot_api_call(
             operation,
-            MEMORY_DOCUMENT_UPDATE_MODEL,
+            DEFAULT_MODEL,
             self.client.responses.parse(
-                model=MEMORY_DOCUMENT_UPDATE_MODEL,
+                model=DEFAULT_MODEL,
                 reasoning={"effort": "medium"},
                 instructions=MEMORY_DOCUMENT_SHORTEN_INSTRUCTIONS,
                 input=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),

@@ -5,7 +5,7 @@ from decimal import Decimal
 from cogs.chatbot.repositories.api_usage import ChatbotApiUsageDaily
 
 PRICING_SOURCE_URL = "https://developers.openai.com/api/docs/pricing"
-PRICING_VERIFIED_ON = datetime.date(2026, 10, 23)
+PRICING_VERIFIED_ON = datetime.date(2026, 12, 22)
 PER_MILLION = Decimal(1_000_000)
 
 
@@ -50,6 +50,19 @@ MODEL_PRICES: dict[str, tuple[ModelPrice, ...]] = {
             Decimal("5.00"),
             Decimal("30.00"),
             image_input_per_million=Decimal("8.00"),
+        ),
+    ),
+    "gpt-6.2-sol": (
+        ModelPrice(
+            datetime.date(2026, 12, 22),
+            Decimal("2.00"),
+            Decimal("0.10"),
+            Decimal("2.50"),
+            Decimal("10.00"),
+            Decimal("4.00"),
+            Decimal("0.20"),
+            Decimal("5.00"),
+            Decimal("15.00"),
         ),
     ),
     "gpt-6.1-sol": (
