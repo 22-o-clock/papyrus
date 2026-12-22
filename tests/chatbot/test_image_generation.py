@@ -35,7 +35,7 @@ class ImageGenerationTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(base64.b64encode(PNG).decode(), state.model_dump_json())
         increment = repository.add.await_args.args[0]
         self.assertEqual(increment.operation, "image_generation")
-        self.assertEqual(increment.model, "gpt-image-2.5-flare")
+        self.assertEqual(increment.model, "gpt-image-2.6-flare")
         self.assertEqual((increment.input_tokens, increment.output_tokens), (100, 1000))
 
     async def test_invalid_prompt_does_not_generate(self) -> None:
@@ -94,6 +94,8 @@ class ImageGenerationTest(unittest.IsolatedAsyncioTestCase):
             self.fail("編集APIが呼ばれていません")
         self.assertEqual(edit_call.kwargs["image"], [("source.png", PNG, "image/png")])
         self.assertEqual(edit_call.kwargs["prompt"], "背景を青く")
+        self.assertEqual(edit_call.kwargs["model"], "gpt-image-2.6-flare")
+        self.assertEqual(repository.add.await_args.args[0].model, edit_call.kwargs["model"])
         self.assertEqual(repository.add.await_args.args[0].image_input_tokens, 200)
         self.assertEqual(state.calls[0]["name"], "edit_image")
         self.assertNotIn(base64.b64encode(PNG).decode(), state.model_dump_json())

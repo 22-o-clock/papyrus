@@ -2,7 +2,6 @@ import base64
 import binascii
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from typing import Any
 
 import discord
@@ -11,21 +10,13 @@ from agents.tool_context import ToolContext
 from openai import APIError, AsyncOpenAI
 from openai.types import ImagesResponse
 
-from cogs.chatbot.models.reply_conversation import ReplyConversation
+from cogs.chatbot.models.reply_conversation import GeneratedFile, ReplyConversation
 from cogs.chatbot.observability import observe_chatbot_api_call
 from cogs.chatbot.services.conversation_tools import ConversationTools
 
-IMAGE_MODEL = "gpt-image-2.5-flare"
+IMAGE_MODEL = "gpt-image-2.6-flare"
 MAX_SOURCE_IMAGES = 16
 MAX_SOURCE_BYTES = 50_000_000
-
-
-@dataclass(frozen=True, slots=True)
-class GeneratedImage:
-    """今回の回答に添付する画像。永続化する会話にはバイナリを含めません。"""
-
-    filename: str
-    content: bytes
 
 
 class ImageGeneration:
@@ -35,7 +26,7 @@ class ImageGeneration:
         """APIクライアントとDiscordの添付上限を設定します。"""
         self.client = client
         self.maximum_file_size = maximum_file_size
-        self.images: list[GeneratedImage] = []
+        self.images: list[GeneratedFile] = []
 
     async def generate(self, arguments: str) -> str:
         """文章の指示から画像を1枚生成し、添付用に保持します。
@@ -132,7 +123,7 @@ class ImageGeneration:
             error_message = "生成画像がDiscordの添付サイズ上限を超えました。"
             raise ValueError(error_message)
         filename = f"generated-{len(self.images) + 1}.png"
-        self.images.append(GeneratedImage(filename, content))
+        self.images.append(GeneratedFile(filename, content))
         return json.dumps({"filename": filename, "status": "ready_to_attach"})
 
     def tool(self, state: ReplyConversation, message_id: int) -> FunctionTool:

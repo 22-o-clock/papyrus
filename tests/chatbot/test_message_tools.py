@@ -30,7 +30,9 @@ class MessageToolsTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.request = AsyncMock()
         guild = SimpleNamespace(id=1, me=None, _state=SimpleNamespace(http=SimpleNamespace(request=self.request)))
-        self.tools: Any = ConversationTools(cast("Any", guild), cast("Any", None), cast("Any", None), 20, cast("Any", None))
+        self.tools: Any = ConversationTools(
+            cast("Any", guild), cast("Any", None), cast("Any", None), Mock(user=SimpleNamespace(id=20)), cast("Any", None)
+        )
         self.channel = SimpleNamespace(id=10, fetch_message=AsyncMock(side_effect=post), history=Mock(side_effect=history))
         self.tools.channel = AsyncMock(return_value=self.channel)
 
@@ -143,7 +145,9 @@ class MessageToolsTest(unittest.IsolatedAsyncioTestCase):
     async def test_actual_channel_guard_rejects_other_guild_and_hidden_history(self) -> None:
         channel = Mock(spec=discord.TextChannel)
         guild = SimpleNamespace(id=1, me=SimpleNamespace(display_name="bot"), get_channel_or_thread=Mock(return_value=channel))
-        tools = ConversationTools(cast("Any", guild), cast("Any", None), cast("Any", None), 20, cast("Any", None))
+        tools = ConversationTools(
+            cast("Any", guild), cast("Any", None), cast("Any", None), Mock(user=SimpleNamespace(id=20)), cast("Any", None)
+        )
         for guild_id, view, read in ((2, True, True), (1, False, True), (1, True, False)):
             channel.guild.id = guild_id
             channel.permissions_for.return_value = SimpleNamespace(view_channel=view, read_message_history=read)
@@ -152,4 +156,113 @@ class MessageToolsTest(unittest.IsolatedAsyncioTestCase):
 
     def test_new_tools_are_available_to_agent(self) -> None:
         names = {tool.name for tool in build_agent_tools(self.tools, ReplyConversation(), 1)}
-        self.assertTrue({"search_messages", "get_message", "get_message_context"} <= names)
+        self.assertTrue({"search_messages", "get_message", "get_message_context", "get_member"} <= names)
+
+
+class EmbedToolsTest(unittest.IsolatedAsyncioTestCase):
+    """返信入力と投稿の再取得で同じEmbedを利用できることを検証します。"""
+
+    def setUp(self) -> None:
+        self.embed = discord.Embed(title="案内", description="説明").add_field(name="時刻", value="12時")
+        self.embed.set_footer(text="備考").set_author(name="作者").set_thumbnail(url="https://example.org/thumb.png")
+        self.post = Mock(
+            id=42,
+            content="",
+            reference=None,
+            attachments=[],
+            embeds=[self.embed],
+            jump_url="https://discord.com/channels/1/10/42",
+        )
+        self.post.channel.id = 10
+        self.post.author = SimpleNamespace(id=30, display_name="person")
+        self.post.created_at = discord.utils.snowflake_time(42)
+        self.messages = Mock(get_attachments=AsyncMock(return_value=[]))
+        self.tools: Any = ConversationTools(Mock(), self.messages, Mock(), Mock(user=SimpleNamespace(id=20)), Mock())
+        self.tools.channel = AsyncMock(return_value=Mock(fetch_message=AsyncMock(return_value=self.post)))
+
+    async def test_embed_only_input_and_legacy_snapshot(self) -> None:
+        snapshot = await self.tools.snapshot(self.post)
+        parts = snapshot.as_input(include_media=False)["content"]
+        data = json.loads(parts[1]["text"])["metadata"]["embeds"][0]
+        self.assertEqual(data["fields"][0]["value"], "12時")
+        self.assertEqual(data["author"]["name"], "作者")
+        self.assertEqual(data["footer"]["text"], "備考")
+        legacy = ConversationMessage.model_validate(snapshot.model_dump(exclude={"embeds"}))
+        self.assertEqual(legacy.embeds, [])
+        self.post.author.id = 20
+        assistant = (await self.tools.snapshot(self.post)).as_input(include_media=False)
+        self.assertEqual(assistant["role"], "assistant")
+        self.assertEqual(json.loads(assistant["content"])["embeds"][0]["title"], "案内")
+
+    async def test_live_image_without_analysis_and_removal(self) -> None:
+        args = {"channel_id": "10", "message_id": "42"}
+        data = json.loads(await self.tools.execute("get_message", json.dumps(args)))["embeds"][0]
+        image_id = data["thumbnail"]["attachment_id"]
+        self.assertLess(int(image_id), 0)
+        self.assertNotIn("attachment_id", self.embed.to_dict()["thumbnail"])
+        request = json.dumps({**args, "attachment_id": image_id})
+        result = await self.tools.execute("get_attachment", request)
+        self.assertEqual(result, [{"type": "input_image", "image_url": "https://example.org/thumb.png"}])
+        self.messages.get_attachments.return_value = [SimpleNamespace(id=int(image_id))]
+        self.post.embeds.clear()
+        with self.assertRaises(ValueError):
+            await self.tools.execute("get_attachment", request)
+
+
+class MemberToolsTest(unittest.IsolatedAsyncioTestCase):
+    """公開プロフィールと画像の選択、所属確認を検証します。"""
+
+    def setUp(self) -> None:
+        state = Mock()
+        self.download = state.http.get_from_cdn = AsyncMock(return_value=b"png")
+        self.guild = Mock(id=1, default_role=None)
+        self.guild.get_role.return_value = SimpleNamespace(id=7, name="管理", is_default=lambda: False)
+        data: Any = {"id": "30", "username": "test", "discriminator": "0", "avatar": "global", "banner": "banner"}
+        user = discord.User(state=state, data=data)
+        state.store_user.return_value = user
+        member_data: Any = {
+            "user": data,
+            "roles": ["7"],
+            "flags": 0,
+            "nick": "太郎",
+            "avatar": "local",
+            "joined_at": "2026-01-01T00:00:00Z",
+        }
+        member = discord.Member(state=state, guild=self.guild, data=member_data)
+        self.guild.fetch_member = AsyncMock(return_value=member)
+        self.client = Mock(fetch_user=AsyncMock(return_value=user))
+        self.tools = ConversationTools(self.guild, Mock(), Mock(), self.client, Mock())
+
+    async def profile(self, image: str | None) -> Any:  # noqa: ANN401
+        """指定した画像を含むプロフィールを要求します。"""
+        return await self.tools.execute("get_member", json.dumps({"user_id": "30", "image": image}))
+
+    async def test_metadata_without_download(self) -> None:
+        data = json.loads(await self.profile(None))
+        self.assertEqual(data["display_name"], "太郎")
+        self.assertEqual(data["roles"], [{"id": "7", "name": "管理"}])
+        self.assertEqual(data["display_avatar"], data["guild_avatar"])
+        self.assertTrue(data["joined_at"].startswith("2026-01-01"))
+        self.download.assert_not_awaited()
+
+    async def test_selected_image_is_sent_with_text(self) -> None:
+        for image, path in (("display_avatar", "local"), ("global_avatar", "global"), ("display_banner", "banner")):
+            with self.subTest(image=image):
+                text, media = await self.profile(image)
+                self.assertEqual(json.loads(text["text"])["requested_image"], image)
+                self.assertEqual(media, {"type": "input_image", "image_url": "data:image/png;base64,cG5n"})
+                self.assertIn(f"/{path}.png?size=512", self.download.call_args.args[0])
+
+    async def test_failure_keeps_member_data_and_reports_missing_image(self) -> None:
+        self.client.fetch_user.side_effect = TimeoutError
+        self.download.side_effect = TimeoutError
+        data = json.loads(await self.profile("display_avatar"))
+        self.assertEqual(data["user_id"], "30")
+        self.assertIn("image_error", data)
+
+    async def test_nonmember_cannot_trigger_lookup(self) -> None:
+        self.guild.fetch_member.side_effect = discord.NotFound(Mock(status=404), "unknown member")
+        with self.assertRaises(discord.NotFound):
+            await self.profile("display_avatar")
+        self.client.fetch_user.assert_not_awaited()
+        self.download.assert_not_awaited()

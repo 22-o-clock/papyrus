@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import json
 import unittest
@@ -22,6 +23,7 @@ from cogs.chatbot.responses_api import (
     ReactionUserInMemory,
     ShortTermMemory,
 )
+from cogs.chatbot.use_cases.attachment import AttachmentUseCases
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
@@ -333,8 +335,27 @@ class ConfigRecordingResponses:
         return SimpleNamespace(output_parsed=self.output_parsed)
 
 
+class AttachmentModelConfigTest(unittest.IsolatedAsyncioTestCase):
+    async def test_analyzes_and_records_attachments_with_sol(self) -> None:
+        """解析と利用量のモデルを一致させます。"""
+        tasks: set[asyncio.Task[None]] = set()
+        use_cases = AttachmentUseCases(AsyncMock(), {}, tasks)
+        responses = ConfigRecordingResponses(SimpleNamespace(summary="test", important_text=""))
+        repository = AsyncMock()
+        with (
+            patch("cogs.chatbot.use_cases.attachment.AsyncOpenAI", return_value=SimpleNamespace(responses=responses)),
+            patch.object(observability, "_usage_repository", repository),
+        ):
+            use_cases.schedule(1, 2, "image.png", "https://example.com/image.png", "image")
+            await asyncio.gather(*tasks)
+        if responses.calls[0]["model"] != "gpt-6.2-sol" or responses.calls[0]["reasoning"] != {"effort": "medium"}:
+            self.fail("添付解析のモデルまたは推論強度が一致しません")
+        if repository.add.await_args.args[0].model != "gpt-6.2-sol":
+            self.fail("添付解析の計測モデルが一致しません")
+
+
 class MemoryModelConfigTest(unittest.IsolatedAsyncioTestCase):
-    async def test_updates_memory_documents_with_luna_and_medium_reasoning(self) -> None:
+    async def test_updates_memory_documents_with_sol_and_medium_reasoning(self) -> None:
         responses = ConfigRecordingResponses(MemoryDocumentUpdateResult())
         client = cast("AsyncOpenAI", SimpleNamespace(responses=responses))
         usage_repository = AsyncMock()
@@ -343,8 +364,8 @@ class MemoryModelConfigTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(observability, "_usage_repository", usage_repository):
             await MemoryDocumentUpdater(client).update({"channel_conversations": [{}] * expected_channel_count})
 
-        if responses.calls[0]["model"] != "gpt-6-luna":
-            self.fail("長期記憶文書の更新がLunaを使用していません")
+        if responses.calls[0]["model"] != "gpt-6.2-sol":
+            self.fail("長期記憶文書の更新がSolを使用していません")
         if responses.calls[0]["reasoning"] != {"effort": "medium"}:
             self.fail("長期記憶文書の更新の推論強度がmediumになっていません")
         if responses.calls[0]["metadata"] != {"operation": "memory_document_update"}:
@@ -361,6 +382,8 @@ class MemoryModelConfigTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(observability, "_usage_repository", usage_repository):
             await MemoryDocumentUpdater(client).shorten({"documents": [{}] * expected_document_count})
 
+        if responses.calls[0]["model"] != "gpt-6.2-sol" or responses.calls[0]["reasoning"] != {"effort": "medium"}:
+            self.fail("短縮処理のモデルまたは推論強度が一致しません")
         if responses.calls[0]["instructions"] != MEMORY_DOCUMENT_SHORTEN_INSTRUCTIONS:
             self.fail("文字数超過時に独立した短縮専用の指示を使用していません")
         if MEMORY_DOCUMENT_UPDATE_INSTRUCTIONS in str(responses.calls[0]["instructions"]):

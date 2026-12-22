@@ -77,7 +77,7 @@ class CustomProfileUseCases:
             return
         if model not in CUSTOM_PROFILE_MODELS:
             await interaction.response.send_message(
-                "モデルは system_default、gpt-6-luna、gpt-6.1-solから選択してください。",
+                "モデルは system_default、gpt-6-luna、gpt-6.2-solから選択してください。",
                 ephemeral=True,
             )
             return

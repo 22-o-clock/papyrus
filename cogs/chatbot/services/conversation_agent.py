@@ -4,7 +4,7 @@ from typing import Any
 import discord
 from agents import CodeInterpreterTool, FunctionTool, OpenAIResponsesModel, Tool, WebSearchTool
 from agents.items import ModelResponse
-from agents.tool import ToolOutputFileContent, ToolOutputImage
+from agents.tool import ToolOutputFileContent, ToolOutputImage, ToolOutputText
 from agents.tool_context import ToolContext
 from openai import AsyncOpenAI
 
@@ -72,8 +72,10 @@ def _function_tool(
     """取得結果をSDK形式に変換し、成功・失敗を記録する関数ツールを作ります。"""
     name = definition["name"]
 
-    async def invoke(_context: ToolContext, arguments: str) -> str | list[ToolOutputImage | ToolOutputFileContent]:
-        """取得失敗はモデルへ返し、画像・PDFはテキスト化せずSDKへ渡します。"""
+    async def invoke(
+        _context: ToolContext, arguments: str
+    ) -> str | list[ToolOutputImage | ToolOutputFileContent | ToolOutputText]:
+        """取得失敗はモデルへ返し、対応する添付はSDKへ直接渡します。"""
         try:
             output = await tools.execute(name, arguments)
             status = "completed"
@@ -83,12 +85,15 @@ def _function_tool(
         state.calls.append({"name": name, "arguments": arguments, "status": status, "requested_by_message_id": str(message_id)})
         if isinstance(output, str):
             return output
-        return [
-            ToolOutputImage(image_url=part["image_url"])
-            if part["type"] == "input_image"
-            else ToolOutputFileContent(file_url=part["file_url"])
-            for part in output
-        ]
+        parts: list[ToolOutputImage | ToolOutputFileContent | ToolOutputText] = []
+        for part in output:
+            if part["type"] == "input_text":
+                parts.append(ToolOutputText(text=part["text"]))
+            elif part["type"] == "input_image":
+                parts.append(ToolOutputImage(image_url=part["image_url"]))
+            else:
+                parts.append(ToolOutputFileContent(file_url=part["file_url"]))
+        return parts
 
     return FunctionTool(
         name=name,

@@ -9,6 +9,7 @@ from cogs.chatbot.models import AttachmentAnalysis
 from cogs.chatbot.observability import observe_chatbot_api_call
 from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessageRepository
 from cogs.chatbot.responses_api import AttachmentInMemory, ShortTermMemory
+from cogs.chatbot.services.model_selection import DEFAULT_MODEL
 
 logger = getLogger(__name__)
 
@@ -75,9 +76,10 @@ class AttachmentUseCases:
         try:
             response = await observe_chatbot_api_call(
                 "attachment_analysis",
-                "gpt-6-luna",
+                DEFAULT_MODEL,
                 AsyncOpenAI().responses.parse(
-                    model="gpt-6-luna",
+                    model=DEFAULT_MODEL,
+                    reasoning={"effort": "medium"},
                     input=analysis_input,
                     text_format=AttachmentAnalysis,
                 ),

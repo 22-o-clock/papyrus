@@ -96,10 +96,12 @@ class CustomProfileModelMigrationTest(unittest.IsolatedAsyncioTestCase):
     async def test_resolves_saved_models_without_rewriting_profiles(self) -> None:
         """保存済みの旧設定を現在のモデルへ読み替えます。"""
         for saved, expected in (
-            ("gpt-5.6-terra", "gpt-6.1-sol"),
+            ("gpt-5.6-terra", "gpt-6.2-sol"),
             ("gpt-5.6-luna", "gpt-6-luna"),
             ("system_default", "system_default"),
-            ("gpt-6.1-sol", "gpt-6.1-sol"),
+            ("gpt-6-luna", "gpt-6-luna"),
+            ("gpt-6.2-sol", "gpt-6.2-sol"),
+            ("gpt-6.1-sol", "gpt-6.2-sol"),
         ):
             with self.subTest(model=saved):
                 repository = MagicMock()

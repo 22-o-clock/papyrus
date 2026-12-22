@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import json
 from collections.abc import Mapping
 from typing import Any
@@ -6,16 +7,48 @@ from typing import Any
 import discord
 from discord.http import Route
 
-from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage
+from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, FileInputBudget
 from cogs.chatbot.repositories.member_alias import ChatbotMemberAliasRepository
 from cogs.chatbot.repositories.memory_document import ChatbotMemoryDocumentRepository
 from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessageRepository
+from cogs.chatbot.services.member_profile import PROFILE_IMAGES, member_profile
 
 MESSAGE_LIMIT = 50
 SEARCH_QUERY_LIMIT = 1024
 SEARCH_INDEX_PENDING = 110000
 SEARCH_LIMIT = 25
 SEARCH_MAX_OFFSET = 9975
+
+
+def embed_image_id(message_id: int, url: str) -> int:
+    """Discordの通常添付と重複しない、投稿別の埋め込み画像IDを返します。"""
+    digest = hashlib.blake2b(f"{message_id}:{url}".encode(), digest_size=8).digest()
+    return -(int.from_bytes(digest, "big") & ((1 << 63) - 1))
+
+
+def _embed_data(message: discord.Message) -> list[dict[str, Any]]:
+    """埋め込み本文と、事前解析されていない画像も取得できる参照を返します。"""
+    attachments = {file.url: file.id for file in message.attachments}
+    result = []
+    for embed in message.embeds:
+        data: dict[str, Any] = dict(embed.to_dict())
+        for key in ("image", "thumbnail"):
+            media = data.get(key)
+            if media and (url := media.get("url")):
+                image_id = attachments.get(url) or embed_image_id(message.id, url)
+                data[key] = {**media, "attachment_id": str(image_id)}
+        result.append(data)
+    return result
+
+
+def _embed_urls(embeds: list[dict[str, Any]]) -> dict[int, str]:
+    """現在のEmbedに残っている画像の取得先を返します。"""
+    return {
+        int(media["attachment_id"]): media.get("proxy_url") or media["url"]
+        for embed in embeds
+        for key in ("image", "thumbnail")
+        if (media := embed.get(key)) and "attachment_id" in media
+    }
 
 
 def function(name: str, description: str, properties: dict[str, Any]) -> dict[str, Any]:
@@ -60,7 +93,7 @@ FUNCTION_TOOLS = [
     ),
     function(
         "get_message",
-        "指定した投稿を直接取得します。投稿リンクの末尾2要素がチャンネルID・メッセージIDです。",
+        "指定した投稿の本文、最新のEmbed、添付情報を取得します。投稿リンクの末尾2要素がチャンネルID・メッセージIDです。",
         {"channel_id": ID, "message_id": ID},
     ),
     function(
@@ -84,6 +117,18 @@ FUNCTION_TOOLS = [
         },
     ),
     function("list_members", "このサーバーのメンバー一覧と、各メンバーを一意に識別できる登録済みの別名を取得します。", {}),
+    function(
+        "get_member",
+        "このサーバーの1人の公開プロフィール、ロール、参加日、アイコン、バナーなどを取得します。",
+        {
+            "user_id": ID,
+            "image": {
+                "type": ["string", "null"],
+                "enum": [*PROFILE_IMAGES, None],
+                "description": "サーバー表示はdisplay_、共通画像はglobal_、情報のみならnull。",
+            },
+        },
+    ),
     function(
         "get_memory",
         "指定人物、ボット自身、サーバー共有の長期記憶を取得します。",
@@ -109,7 +154,7 @@ FUNCTION_TOOLS = [
     ),
     function(
         "get_attachment",
-        "閲覧可能な任意の投稿の画像・PDF本体を取得します。",
+        "投稿の添付やEmbedの画像・サムネイルを取得します。PDF、Office文書、CSV、テキスト、ソースコードにも対応します。",
         {
             "channel_id": ID,
             "message_id": ID,
@@ -127,15 +172,16 @@ class ConversationTools:
         guild: discord.Guild,
         messages: ChatbotShortTermMessageRepository,
         memory: ChatbotMemoryDocumentRepository,
-        bot_id: int,
+        client: discord.Client,
         aliases: ChatbotMemberAliasRepository,
     ) -> None:
         """対象サーバー、投稿・記憶の保存先、応答するBotを設定します。"""
         self.guild = guild
         self.messages = messages
         self.memory = memory
-        self.bot_id = bot_id
+        self.bot_id = client.user.id if client.user else None
         self.aliases = aliases
+        self.client = client
         self.bot_name = guild.me.display_name if guild.me else "Papyrus"
 
     async def channel(self, channel_id: int) -> discord.TextChannel | discord.Thread | discord.VoiceChannel:
@@ -192,22 +238,24 @@ class ConversationTools:
                     filename=attachment.filename,
                     url=attachment.url,
                     kind=kind,
+                    size=attachment.size,
                     summary=analysis.summary or "" if analysis else "",
                     important_text=analysis.important_text or "" if analysis else "",
                 )
             )
-        # 既存の添付解析が保存したEmbed画像も再取得可能にする。
+        embeds = _embed_data(message)
+        embed_urls = _embed_urls(embeds)
         attachments.extend(
             ConversationAttachment(
                 attachment_id=a.id,
                 filename=a.filename,
-                url=a.url,
+                url=embed_urls[a.id],
                 kind=a.kind,
                 summary=a.summary or "",
                 important_text=a.important_text or "",
             )
             for a in stored.values()
-            if a.id < 0
+            if a.id < 0 and a.id in embed_urls
         )
         reference = message.reference
         return ConversationMessage(
@@ -221,6 +269,7 @@ class ConversationTools:
             parent_channel_id=reference.channel_id if reference else None,
             is_assistant=message.author.id == self.bot_id,
             attachments=attachments,
+            embeds=embeds,
         )
 
     async def execute(self, name: str, arguments: str) -> str | list[dict[str, Any]]:
@@ -231,7 +280,7 @@ class ConversationTools:
             arguments: ツール引数を格納したJSONオブジェクト文字列。
 
         Returns:
-            JSON文字列、または画像・PDFを含むツール出力用コンテンツ。
+            JSON文字列、または対応添付を含むツール出力用コンテンツ。
 
         Raises:
             ValueError: JSON、ツール名、引数の値が不正な場合。
@@ -246,6 +295,8 @@ class ConversationTools:
             raise TypeError(error_message)
         if name == "list_members":
             return await self._members()
+        if name == "get_member":
+            return await member_profile(self.guild, self.client, int(args["user_id"]), args.get("image"))
         handlers = {
             "get_memory": self._memory,
             "get_messages": self._messages,
@@ -421,7 +472,7 @@ class ConversationTools:
             args: channel_id、message_id、attachment_idを持つ引数。
 
         Returns:
-            画像・PDFの入力コンテンツ。非対応形式はURLと説明を含むJSON。
+            対応する添付の入力コンテンツ。非対応形式や容量超過の場合は説明を含むJSON。
 
         Raises:
             ValueError: 指定した添付が投稿に存在しない場合。
@@ -430,18 +481,22 @@ class ConversationTools:
         channel = await self.channel(int(args["channel_id"]))
         message = await channel.fetch_message(int(args["message_id"]))
         snapshot = await self.snapshot(message)
-        attachment = next((a for a in snapshot.attachments if a.attachment_id == int(args["attachment_id"])), None)
+        attachment_id = int(args["attachment_id"])
+        if attachment_id < 0 and (url := _embed_urls(snapshot.embeds).get(attachment_id)):
+            return [{"type": "input_image", "image_url": url}]
+        attachment = next((a for a in snapshot.attachments if a.attachment_id == attachment_id), None)
         if attachment is None:
             error_message = "添付が削除されたか、指定した投稿に存在しません。"
             raise ValueError(error_message)
-        if attachment.kind == "image":
-            return [{"type": "input_image", "image_url": attachment.url}]
-        if attachment.kind == "pdf":
-            return [{"type": "input_file", "file_url": attachment.url}]
-        return json.dumps(
-            {"filename": attachment.filename, "url": attachment.url, "error": "直接解析できる添付は画像とPDFです。"},
-            ensure_ascii=False,
-        )
+        part = attachment.input_part(FileInputBudget())
+        if part is None:
+            return json.dumps(
+                {"filename": attachment.filename, "url": attachment.url, "error": "直接解析できないファイル形式です。"},
+                ensure_ascii=False,
+            )
+        if part["type"] == "input_text":
+            return json.dumps({"filename": attachment.filename, "error": part["text"]}, ensure_ascii=False)
+        return [part]
 
     async def _channels(self) -> str:
         """閲覧可能なカテゴリ・チャンネル・スレッドを階層化して返します。

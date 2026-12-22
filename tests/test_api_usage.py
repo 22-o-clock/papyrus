@@ -13,6 +13,7 @@ from cogs.api_usage.openai_usage import (
     OpenAIUsageSummary,
     _aggregate_costs,
     _aggregate_model_usage,
+    credit_period_for_date,
     utc_report_period,
 )
 from cogs.api_usage.services.message_delivery import ApiUsageReportMessageDelivery, ReportMessageOwnershipError
@@ -255,6 +256,9 @@ class ApiUsageAggregationTest(TestCase):
         )
         row.usage_date = datetime.date(2026, 10, 21)
         ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("0.185"))
+        row.model = "gpt-6.2-sol"
+        row.usage_date = datetime.date(2026, 12, 22)
+        ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("0.185"))
 
     def test_gpt_6_1_sol_long_context_cost(self) -> None:
         """長文料金とキャッシュの内訳を確認します。"""
@@ -272,11 +276,17 @@ class ApiUsageAggregationTest(TestCase):
         )
         row.usage_date = datetime.date(2026, 10, 21)
         ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("1.07"))
+        row.model = "gpt-6.2-sol"
+        row.usage_date = datetime.date(2026, 12, 22)
+        ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("1.07"))
 
     def test_image_generation_cost_uses_text_input_and_image_output(self) -> None:
         """画像生成APIの入力・出力をそれぞれの単価で計算します。"""
         row = create_usage("image_generation", "gpt-image-2.5-flare", input_tokens=100, output_tokens=1_000)
         row.usage_date = datetime.date(2026, 10, 21)
+        ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("0.0305"))
+        row.model = "gpt-image-2.6-flare"
+        row.usage_date = datetime.date(2026, 12, 22)
         ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("0.0305"))
 
     def test_image_editing_charges_image_and_text_inputs_separately(self) -> None:
@@ -289,6 +299,9 @@ class ApiUsageAggregationTest(TestCase):
         ensure_equal(usage.input_tokens, 300)
         ensure_equal(usage.image_input_tokens, 200)
         ensure_equal(usage.model_cost, Decimal("0.0321"))
+        row.model = "gpt-image-2.6-flare"
+        row.usage_date = datetime.date(2026, 12, 22)
+        ensure_equal(aggregate_feature_usages([row])[0].model_cost, Decimal("0.0321"))
 
     def test_unknown_model_is_explicitly_marked(self) -> None:
         usage = aggregate_feature_usages([create_usage("draft_generation", "unknown-model", input_tokens=10_000)])[0]
@@ -350,14 +363,80 @@ class ApiUsageAggregationTest(TestCase):
         ensure_equal(usages[0].output_tokens, 15)
 
 
+class CreditPeriodTest(TestCase):
+    def test_initial_grant_and_renewal_boundaries(self) -> None:
+        """初回付与の前後、年越し、更新当日の対象期間を確認します。"""
+        date = datetime.date
+        first = date(2025, 12, 29), date(2026, 1, 12)
+        ensure_equal(credit_period_for_date(date(2025, 12, 28), first), None)
+        ensure_equal(credit_period_for_date(first[0], first), first)
+        ensure_equal(credit_period_for_date(date(2026, 1, 11), first), first)
+        ensure_equal(credit_period_for_date(first[1], first), (first[1], date(2026, 2, 12)))
+        ensure_equal(credit_period_for_date(date(2027, 1, 1), first), (date(2026, 12, 12), date(2027, 1, 12)))
+
+    def test_short_month_preserves_renewal_day(self) -> None:
+        """閏年の月末を越えても元の更新日に戻ります。"""
+        date = datetime.date
+        first = date(2028, 1, 15), date(2028, 1, 31)
+        ensure_equal(credit_period_for_date(date(2028, 2, 28), first), (first[1], date(2028, 2, 29)))
+        ensure_equal(credit_period_for_date(date(2028, 3, 1), first), (date(2028, 2, 29), date(2028, 3, 31)))
+
+
 class OpenAIUsageClientTest(IsolatedAsyncioTestCase):
+    async def test_credit_total_adds_only_earlier_days_in_same_project(self) -> None:
+        """対象日を二重に含めず、日次と同じプロジェクトを集計します。"""
+        first = datetime.date(2025, 12, 29), datetime.date(2026, 1, 12)
+        report_date = datetime.date(2026, 1, 2)
+        client = OpenAIOrganizationUsageClient("test-key", project_id="project", credit_first_period=first)
+        daily = [{"amount": {"value": "0.42"}}]
+        earlier = [{"amount": {"value": "2.01"}}, {"amount": {"value": "0.37"}}]
+        with patch.object(client, "_fetch_all_results", new=AsyncMock(side_effect=[daily, earlier, [], [], []])) as fetch:
+            summary = await client.fetch_daily_summary(report_date)
+        ensure_equal(summary.total_cost, Decimal("0.42"))
+        ensure_equal(summary.credit_cost, Decimal("2.80"))
+        ensure_equal(summary.credit_period, first)
+        params = dict(fetch.await_args_list[1].args[2])
+        ensure_equal(params["project_ids"], "project")
+        ensure_equal(params["limit"], "4")
+        ensure_equal(int(params["start_time"]), utc_report_period(first[0])[0].timestamp())
+        ensure_equal(int(params["end_time"]), utc_report_period(report_date)[0].timestamp())
+        embed = build_usage_embed(report_date, [], summary, ReportMeasurementState(started_at=None, error_count=0))
+        ensure_contains("特典期間の累計 **$2.800**", str(embed.fields[0].value))
+        ensure_contains("次回更新 2026-01-12", str(embed.fields[0].value))
+
+    async def test_credit_renewal_starts_at_daily_cost(self) -> None:
+        """更新日には前期間の費用を取得しません。"""
+        first = datetime.date(2026, 1, 1), datetime.date(2026, 1, 12)
+        client = OpenAIOrganizationUsageClient("test-key", credit_first_period=first)
+        with patch.object(client, "_fetch_all_results", new=AsyncMock(side_effect=[[], [], [], []])) as fetch:
+            summary = await client.fetch_daily_summary(first[1])
+        ensure_equal(fetch.await_count, 4)
+        ensure_equal(summary.credit_cost, Decimal(0))
+        ensure_equal(summary.credit_period, (first[1], datetime.date(2026, 2, 12)))
+
+    async def test_credit_fetch_failure_keeps_daily_cost(self) -> None:
+        """期間累計だけが失敗したときに途中の金額を累計として表示しません。"""
+        first = datetime.date(2026, 1, 1), datetime.date(2026, 1, 12)
+        client = OpenAIOrganizationUsageClient("test-key", credit_first_period=first)
+        daily = [{"amount": {"value": "1.21"}}]
+        with (
+            patch.object(client, "_fetch_all_results", new=AsyncMock(side_effect=[daily, TimeoutError(), [], [], []])),
+            self.assertLogs("cogs.api_usage.openai_usage", level="ERROR"),
+        ):
+            summary = await client.fetch_daily_summary(datetime.date(2026, 1, 7))
+        ensure_equal(summary.total_cost, Decimal("1.21"))
+        ensure_equal(summary.credit_cost, None)
+        ensure(summary.usage_available)
+        embed = build_usage_embed(summary.report_date, [], summary, ReportMeasurementState(started_at=None, error_count=0))
+        ensure_contains("特典期間の累計 **取得できませんでした**", str(embed.fields[0].value))
+
     async def test_image_models_in_completions_are_compared_as_images(self) -> None:
         """画像モデルの集計元が変わっても一致する利用量に警告を出しません。"""
         for completion_images, endpoint_images in [(2, 0), (0, 2), (2, 2)]:
             with self.subTest(completions=completion_images, images=endpoint_images):
                 client = OpenAIOrganizationUsageClient("test-key", project_id="test-project")
                 image_row = {
-                    "model": "gpt-image-2.5-flare",
+                    "model": "gpt-image-2.6-flare",
                     "num_model_requests": 2,
                     "input_tokens": 100,
                     "output_tokens": 1_000,
@@ -377,13 +456,13 @@ class OpenAIUsageClientTest(IsolatedAsyncioTestCase):
                         ]
                     ),
                 ):
-                    summary = await client.fetch_daily_summary(datetime.date(2026, 10, 21))
+                    summary = await client.fetch_daily_summary(datetime.date(2026, 12, 22))
                 ensure_equal(summary.image_requests, 2)
                 ensure_equal([usage.model for usage in summary.completion_usage], ["gpt-6-luna"])
                 rows = [
                     create_usage("reply_generation", "gpt-6-luna", input_tokens=50, output_tokens=10),
                     create_usage(
-                        "image_generation", "gpt-image-2.5-flare", success_count=2, input_tokens=100, output_tokens=1_000
+                        "image_generation", "gpt-image-2.6-flare", success_count=2, input_tokens=100, output_tokens=1_000
                     ),
                 ]
                 for row in rows:
@@ -524,7 +603,7 @@ class ApiUsageObservationTest(IsolatedAsyncioTestCase):
             patch.object(observability, "_usage_repository", repository),
             self.assertLogs("cogs.chatbot.observability", level="DEBUG") as captured_logs,
         ):
-            result = await observability.observe_chatbot_api_call("reply_generation", "gpt-6.1-sol", request())
+            result = await observability.observe_chatbot_api_call("reply_generation", "gpt-6.2-sol", request())
 
         ensure(result is response)
         increment = repository.add.await_args.args[0]

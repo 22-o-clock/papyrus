@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import os
 from dataclasses import dataclass
 from enum import StrEnum
@@ -25,6 +26,7 @@ OPTIONAL_ENVIRONMENT_KEYS = (
     "AUDIT_IMMUNITY",
     "LASTFM_IDS",
     "LOG_LEVEL",
+    "OPENAI_CREDIT_FIRST_PERIOD",
 )
 
 REQUIRED_ENVIRONMENT_KEYS = (
@@ -103,6 +105,7 @@ class RuntimeEnvironment:
     chatbot_test_channel_ids: frozenset[int]
     api_usage_report_target_id: int
     cynicism_report_target_id: int
+    credit_first_period: tuple[datetime.date, datetime.date] | None = None
 
     @property
     def is_debug(self) -> bool:
@@ -128,6 +131,17 @@ def configure_runtime_environment(environ: Mapping[str, str] | None = None) -> R
     global _runtime_environment  # noqa: PLW0603 - Discord接続前に一度だけ確定する起動設定のため。
     values = os.environ if environ is None else environ
     errors = _validate_environment(values)
+    credit_first_period = None
+    period = values.get("OPENAI_CREDIT_FIRST_PERIOD", "").strip()
+    if period:
+        try:
+            start, renewal = map(datetime.date.fromisoformat, period.split("/"))
+        except ValueError:
+            errors.append("OPENAI_CREDIT_FIRST_PERIOD must be YYYY-MM-DD/YYYY-MM-DD")
+        else:
+            if start >= renewal or renewal - start > datetime.timedelta(days=31):
+                errors.append("OPENAI_CREDIT_FIRST_PERIOD must span 1 to 31 days")
+            credit_first_period = (start, renewal)
     if errors:
         details = "\n- ".join(errors)
         message = f"Invalid Bot environment configuration:\n- {details}"
@@ -144,6 +158,7 @@ def configure_runtime_environment(environ: Mapping[str, str] | None = None) -> R
     )
     runtime = RuntimeEnvironment(
         environment=environment,
+        credit_first_period=credit_first_period,
         enabled_cogs=_parse_enabled_cogs(values[ENABLED_COGS_KEY]),
         chatbot_test_channel_ids=frozenset((int(values[DEBUG_CHATBOT_CHANNEL_ID_KEY]),)),
         api_usage_report_target_id=int(values[api_usage_report_target_key]),
