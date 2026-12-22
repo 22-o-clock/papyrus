@@ -7,6 +7,7 @@ from logging import getLogger
 from typing import Any
 
 import aiohttp
+from dateutil.relativedelta import relativedelta
 
 OPENAI_API_BASE_URL = "https://api.openai.com/v1"
 JST = datetime.timezone(datetime.timedelta(hours=9))
@@ -41,6 +42,8 @@ class OpenAIUsageSummary:
     currency: str = "usd"
     usage_available: bool = False
     image_requests: int = 0
+    credit_period: tuple[datetime.date, datetime.date] | None = None
+    credit_cost: Decimal | None = None
 
     @property
     def total_cost(self) -> Decimal:
@@ -48,25 +51,55 @@ class OpenAIUsageSummary:
         return sum(self.costs.values(), start=Decimal())
 
 
+def credit_period_for_date(
+    report_date: datetime.date,
+    first_period: tuple[datetime.date, datetime.date] | None,
+) -> tuple[datetime.date, datetime.date] | None:
+    """対象日を含む特典期間をUTC日付の半開区間で返す。初回は途中付与に対応する。"""
+    if first_period is None or report_date < first_period[0]:
+        return None
+    _, renewal = first_period
+    if report_date < renewal:
+        return first_period
+    # 月末に丸めた後も次月は本来の更新日に戻す。
+    start = report_date + relativedelta(day=renewal.day)
+    if start > report_date:
+        start = report_date + relativedelta(months=-1, day=renewal.day)
+    return start, start + relativedelta(months=1, day=renewal.day)
+
+
 class OpenAIOrganizationUsageClient:
     """Organization Usage APIとCosts APIから日次集計を取得します。"""
 
-    def __init__(self, admin_api_key: str, *, project_id: str | None = None) -> None:
+    def __init__(
+        self,
+        admin_api_key: str,
+        *,
+        project_id: str | None = None,
+        credit_first_period: tuple[datetime.date, datetime.date] | None = None,
+    ) -> None:
+        self._credit_first_period = credit_first_period
         self._admin_api_key = admin_api_key
         self._project_id = project_id
 
-    async def fetch_daily_summary(self, report_date: datetime.date) -> OpenAIUsageSummary:
-        """指定したUTC暦日の利用量と請求コストを取得します。"""
-        start, end = utc_report_period(report_date)
+    def _parameters(self, start: datetime.datetime, end: datetime.datetime) -> list[tuple[str, str]]:
+        """日次と期間累計で同じプロジェクトとUTC境界を使用します。"""
         base_parameters = [
             ("start_time", str(int(start.timestamp()))),
             ("end_time", str(int(end.timestamp()))),
             ("bucket_width", "1d"),
-            ("limit", "1"),
+            ("limit", str((end - start).days)),
         ]
         if self._project_id is not None:
             base_parameters.append(("project_ids", self._project_id))
 
+        return base_parameters
+
+    async def fetch_daily_summary(self, report_date: datetime.date) -> OpenAIUsageSummary:
+        """指定したUTC暦日の利用量と請求コストを取得します。"""
+        start, end = utc_report_period(report_date)
+        base_parameters = self._parameters(start, end)
+        period = credit_period_for_date(report_date, self._credit_first_period)
         headers = {"Authorization": f"Bearer {self._admin_api_key}"}
         async with aiohttp.ClientSession(headers=headers) as session:
             cost_results = await self._fetch_all_results(
@@ -74,12 +107,27 @@ class OpenAIOrganizationUsageClient:
                 "/organization/costs",
                 [*base_parameters, ("group_by", "line_item")],
             )
+            costs, currency = _aggregate_costs(cost_results)
+            credit_cost = None
+            if period is not None:
+                # 対象日分は取得済みの日次額を使い、前日までの費用だけを加算する。
+                credit_cost = sum(costs.values(), start=Decimal())
+                if period[0] < report_date:
+                    period_start, _ = utc_report_period(period[0])
+                    try:
+                        previous = await self._fetch_all_results(
+                            session, "/organization/costs", self._parameters(period_start, start)
+                        )
+                        previous_costs, _ = _aggregate_costs(previous)
+                        credit_cost += sum(previous_costs.values(), start=Decimal())
+                    except Exception:
+                        logger.exception("Failed to fetch credit period costs (report_date=%s)", report_date)
+                        credit_cost = None
             completion_results, embedding_results, image_results, usage_available = await self._fetch_usage_results(
                 session,
                 base_parameters,
             )
 
-        costs, currency = _aggregate_costs(cost_results)
         completion_usage = _aggregate_model_usage(completion_results)
         image_requests = {usage.model: usage.requests for usage in _aggregate_model_usage(image_results)}
         for usage in completion_usage:
@@ -92,6 +140,8 @@ class OpenAIOrganizationUsageClient:
             completion_usage=completion_usage,
             embedding_usage=_aggregate_model_usage(embedding_results),
             costs=costs,
+            credit_period=period,
+            credit_cost=credit_cost,
             currency=currency,
             usage_available=usage_available,
             image_requests=sum(image_requests.values()),

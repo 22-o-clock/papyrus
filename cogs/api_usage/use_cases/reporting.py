@@ -49,6 +49,7 @@ class ApiUsageReportUseCases:
         self._client = OpenAIOrganizationUsageClient(
             os.environ["OPENAI_ADMIN_API_KEY"],
             project_id=os.environ["OPENAI_USAGE_PROJECT_ID"],
+            credit_first_period=self._runtime_environment.credit_first_period,
         )
         self._message_delivery = ApiUsageReportMessageDelivery(bot, self._database, self._target_id)
         self._report_lock = asyncio.Lock()
@@ -188,7 +189,7 @@ class ApiUsageReportUseCases:
             self._target_id,
             message.id,
             posted_at=posted_at,
-            openai_cost_available=summary is not None,
+            openai_cost_available=summary is not None and (summary.credit_period is None or summary.credit_cost is not None),
         )
 
     async def _fetch_openai_summary(self, report_date: datetime.date) -> OpenAIUsageSummary | None:

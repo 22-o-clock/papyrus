@@ -82,6 +82,20 @@ class RuntimeEnvironmentTest(unittest.TestCase):
 
         ensure(runtime.enabled_cogs == ())
 
+    def test_credit_first_period_is_optional_and_validated(self) -> None:
+        """特典期間の空欄を許可し、不正な日付や逆転した期間を拒否します。"""
+        ensure(configure_runtime_environment(valid_environment()).credit_first_period is None)
+        runtime = configure_runtime_environment(valid_environment(OPENAI_CREDIT_FIRST_PERIOD="2026-01-01/2026-01-12"))
+        ensure(runtime.credit_first_period is not None)
+        for value in ("invalid", "2026-01-12/2026-01-01", "2026-01-01/2026-03-01"):
+            with self.subTest(value=value):
+                try:
+                    configure_runtime_environment(valid_environment(OPENAI_CREDIT_FIRST_PERIOD=value))
+                except RuntimeError as error:
+                    ensure_contains("OPENAI_CREDIT_FIRST_PERIOD", str(error))
+                    continue
+                raise AssertionError
+
     def test_debug_requires_test_channel(self) -> None:
         try:
             configure_runtime_environment(

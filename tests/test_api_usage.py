@@ -13,6 +13,7 @@ from cogs.api_usage.openai_usage import (
     OpenAIUsageSummary,
     _aggregate_costs,
     _aggregate_model_usage,
+    credit_period_for_date,
     utc_report_period,
 )
 from cogs.api_usage.services.message_delivery import ApiUsageReportMessageDelivery, ReportMessageOwnershipError
@@ -356,7 +357,73 @@ class ApiUsageAggregationTest(TestCase):
         ensure_equal(usages[0].output_tokens, 15)
 
 
+class CreditPeriodTest(TestCase):
+    def test_initial_grant_and_renewal_boundaries(self) -> None:
+        """初回付与の前後、年越し、更新当日の対象期間を確認します。"""
+        date = datetime.date
+        first = date(2025, 12, 29), date(2026, 1, 12)
+        ensure_equal(credit_period_for_date(date(2025, 12, 28), first), None)
+        ensure_equal(credit_period_for_date(first[0], first), first)
+        ensure_equal(credit_period_for_date(date(2026, 1, 11), first), first)
+        ensure_equal(credit_period_for_date(first[1], first), (first[1], date(2026, 2, 12)))
+        ensure_equal(credit_period_for_date(date(2027, 1, 1), first), (date(2026, 12, 12), date(2027, 1, 12)))
+
+    def test_short_month_preserves_renewal_day(self) -> None:
+        """閏年の月末を越えても元の更新日に戻ります。"""
+        date = datetime.date
+        first = date(2028, 1, 15), date(2028, 1, 31)
+        ensure_equal(credit_period_for_date(date(2028, 2, 28), first), (first[1], date(2028, 2, 29)))
+        ensure_equal(credit_period_for_date(date(2028, 3, 1), first), (date(2028, 2, 29), date(2028, 3, 31)))
+
+
 class OpenAIUsageClientTest(IsolatedAsyncioTestCase):
+    async def test_credit_total_adds_only_earlier_days_in_same_project(self) -> None:
+        """対象日を二重に含めず、日次と同じプロジェクトを集計します。"""
+        first = datetime.date(2025, 12, 29), datetime.date(2026, 1, 12)
+        report_date = datetime.date(2026, 1, 2)
+        client = OpenAIOrganizationUsageClient("test-key", project_id="project", credit_first_period=first)
+        daily = [{"amount": {"value": "0.42"}}]
+        earlier = [{"amount": {"value": "2.01"}}, {"amount": {"value": "0.37"}}]
+        with patch.object(client, "_fetch_all_results", new=AsyncMock(side_effect=[daily, earlier, [], [], []])) as fetch:
+            summary = await client.fetch_daily_summary(report_date)
+        ensure_equal(summary.total_cost, Decimal("0.42"))
+        ensure_equal(summary.credit_cost, Decimal("2.80"))
+        ensure_equal(summary.credit_period, first)
+        params = dict(fetch.await_args_list[1].args[2])
+        ensure_equal(params["project_ids"], "project")
+        ensure_equal(params["limit"], "4")
+        ensure_equal(int(params["start_time"]), utc_report_period(first[0])[0].timestamp())
+        ensure_equal(int(params["end_time"]), utc_report_period(report_date)[0].timestamp())
+        embed = build_usage_embed(report_date, [], summary, ReportMeasurementState(started_at=None, error_count=0))
+        ensure_contains("特典期間の累計 **$2.800**", str(embed.fields[0].value))
+        ensure_contains("次回更新 2026-01-12", str(embed.fields[0].value))
+
+    async def test_credit_renewal_starts_at_daily_cost(self) -> None:
+        """更新日には前期間の費用を取得しません。"""
+        first = datetime.date(2026, 1, 1), datetime.date(2026, 1, 12)
+        client = OpenAIOrganizationUsageClient("test-key", credit_first_period=first)
+        with patch.object(client, "_fetch_all_results", new=AsyncMock(side_effect=[[], [], [], []])) as fetch:
+            summary = await client.fetch_daily_summary(first[1])
+        ensure_equal(fetch.await_count, 4)
+        ensure_equal(summary.credit_cost, Decimal(0))
+        ensure_equal(summary.credit_period, (first[1], datetime.date(2026, 2, 12)))
+
+    async def test_credit_fetch_failure_keeps_daily_cost(self) -> None:
+        """期間累計だけが失敗したときに途中の金額を累計として表示しません。"""
+        first = datetime.date(2026, 1, 1), datetime.date(2026, 1, 12)
+        client = OpenAIOrganizationUsageClient("test-key", credit_first_period=first)
+        daily = [{"amount": {"value": "1.21"}}]
+        with (
+            patch.object(client, "_fetch_all_results", new=AsyncMock(side_effect=[daily, TimeoutError(), [], [], []])),
+            self.assertLogs("cogs.api_usage.openai_usage", level="ERROR"),
+        ):
+            summary = await client.fetch_daily_summary(datetime.date(2026, 1, 7))
+        ensure_equal(summary.total_cost, Decimal("1.21"))
+        ensure_equal(summary.credit_cost, None)
+        ensure(summary.usage_available)
+        embed = build_usage_embed(summary.report_date, [], summary, ReportMeasurementState(started_at=None, error_count=0))
+        ensure_contains("特典期間の累計 **取得できませんでした**", str(embed.fields[0].value))
+
     async def test_image_models_in_completions_are_compared_as_images(self) -> None:
         """画像モデルの集計元が変わっても一致する利用量に警告を出しません。"""
         for completion_images, endpoint_images in [(2, 0), (0, 2), (2, 2)]:

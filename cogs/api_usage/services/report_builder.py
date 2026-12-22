@@ -45,7 +45,6 @@ def build_usage_embed(
 ) -> discord.Embed:
     """合計費用と利用量を中心に簡潔な日次Embedを作ります。"""
     estimated_total = sum((usage.estimated_cost for usage in feature_usages), start=Decimal())
-    exact_total = openai_summary.total_cost if openai_summary is not None else None
     embed = discord.Embed(
         title="Chatbot API 日次レポート",
         description=(
@@ -57,7 +56,7 @@ def build_usage_embed(
     embed.add_field(
         name="コスト概要",
         value=_format_cost_summary(
-            exact_total,
+            openai_summary,
             estimated_total,
             measurement_state.started_at,
             report_date,
@@ -90,7 +89,7 @@ def build_usage_embed(
 
 
 def _format_cost_summary(
-    exact_total: Decimal | None,
+    summary: OpenAIUsageSummary | None,
     estimated_total: Decimal,
     measurement_started_at: datetime.datetime | None,
     report_date: datetime.date,
@@ -98,9 +97,15 @@ def _format_cost_summary(
     report_is_complete: bool,
 ) -> str:
     """確定額・推定額と集計状況を短い概要にする。"""
+    exact_total = summary.total_cost if summary is not None else None
     exact_text = _format_usd(exact_total) if exact_total is not None else "取得できませんでした (後で再試行)"
     openai_label = "OpenAI確定額" if report_is_complete else "OpenAI集計額 (暫定)"
     lines = [f"{openai_label}: **{exact_text}**", f"推定額: **{_format_usd(estimated_total)}**"]
+    if summary is not None and summary.credit_period is not None:
+        start, renewal = summary.credit_period
+        cost = _format_usd(summary.credit_cost) if summary.credit_cost is not None else "取得できませんでした"
+        label = "特典期間の累計" if report_is_complete else "特典期間の累計 (暫定)"
+        lines.append(f"{label} **{cost}** ({start:%Y-%m-%d}〜{report_date:%m-%d} UTC、次回更新 {renewal:%Y-%m-%d})")
     if measurement_started_at is not None and measurement_started_at.astimezone(UTC).date() == report_date:
         lines.append(f"※ 計測は {measurement_started_at.astimezone(JST):%Y-%m-%d %H:%M:%S JST} からの部分集計です。")
     if not report_is_complete:

@@ -45,6 +45,9 @@ Cogを読み込まず、カンマ区切りのCog名では指定したCogだけ�
 
 #### API usageレポート
 
+- 特典期間の累計表示には、ローカル環境と本番のActions Secretsで `OPENAI_CREDIT_FIRST_PERIOD` に
+  初回付与日と初回更新日を `YYYY-MM-DD/YYYY-MM-DD` 形式で設定する。初回更新日以降は毎月同じ日に更新する。
+  未設定の場合は日次のみを表示する。詳細は[API利用レポートの保守](maintenance/openai_api_usage.md)を参照する。
 - API利用量の計測はChatbot側で初期化する。`ENABLED_COGS=chatbot`だけで起動しても記録する。
 - `api_usage`を単独で起動する場合は、保存済みの利用量を集計・投稿する。
 
