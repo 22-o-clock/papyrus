@@ -11,18 +11,18 @@ logger = getLogger(__name__)
 
 INITIAL_DELAY = 5.0
 UPDATE_INTERVAL = 3.0
-PREPARING = "⏳ 回答を準備しています…"
-WRITING = "✍️ 回答をまとめています…"
-SEARCHING = "🔎 Webを検索しています…"
-COMPUTING = "📊 コードを実行しています…"
+PREPARING = "⏳ Thinking…"
+WRITING = "✍️ Writing a reply…"
+SEARCHING = "🔎 Searching the web…"
+COMPUTING = "📊 Running code…"
 _TOOL_LABELS = {
-    "select_web_images": "🔍 写真を選んでいます…",
-    "search_web_images": "🔎 Webで画像を探しています…",
-    "generate_image": "🎨 画像を生成しています…",
-    "edit_image": "🎨 画像を編集しています…",
-    "get_attachment": "📎 添付ファイルを確認しています…",
-    "get_memory": "📚 記憶を確認しています…",
-    "get_member": "👤 メンバー情報を確認しています…",
+    "select_web_images": "🔍 Selecting photos…",
+    "search_web_images": "🔎 Searching for images…",
+    "generate_image": "🎨 Generating an image…",
+    "edit_image": "🎨 Editing an image…",
+    "get_attachment": "📎 Checking attachments…",
+    "get_memory": "📚 Checking memory…",
+    "get_member": "👤 Looking up member details…",
 }
 _LABELS = {PREPARING, WRITING, SEARCHING, COMPUTING, *_TOOL_LABELS.values()}
 

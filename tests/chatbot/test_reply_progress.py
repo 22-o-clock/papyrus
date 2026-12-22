@@ -70,7 +70,7 @@ class ReplyProgressTest(IsolatedAsyncioTestCase):
         self.progress.update(SimpleNamespace(type="response.output_item.added", item=tool))
         self.status.content = self.progress.label
         self.status.author.bot = True
-        if not is_progress_message(self.status) or "画像" not in self.status.content or "private" in self.status.content:
+        if not is_progress_message(self.status) or self.status.content != "🔎 Searching for images…":
             self.fail("画像検索の表示が不正です")
         self.status.author.bot = False
         if is_progress_message(self.status):
