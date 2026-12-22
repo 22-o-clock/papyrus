@@ -4,19 +4,35 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
 
-from discord import Colour, Interaction, TextChannel, Thread, app_commands
+import discord
+from discord import AllowedMentions, Interaction, Object, TextChannel, Thread, app_commands
 from discord.ext import commands, tasks
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from cogs.remind.database import ReminderDatabase, ReminderTable
+from cogs.remind.database import DebugReminders, ReminderDatabase, ReminderTable
+from cogs.remind.views import show_reminders
 from core.exception.exception import ArgumentError
 from core.runtime_environment import get_runtime_environment
-from core.tools.ebd import add_timestamp_footer, make_simple_embed
 
 logger = getLogger(__name__)
 
 JST = timezone(timedelta(hours=9))
 MAX_REMINDER_INDEX_LENGTH = 10
+MAX_REMINDER_LENGTH = 1800
+
+
+def prepare_reminder(request: Interaction | discord.Message, time: datetime, content: str) -> ReminderTable:
+    """実際の依頼から所有者・通知先・重複防止用IDを決める。"""
+    if not isinstance(request.channel, TextChannel | Thread):
+        message = "テキストチャンネルまたはスレッドから依頼してください。"
+        raise ArgumentError(message)
+    if not content.strip() or len(content) > MAX_REMINDER_LENGTH:
+        message = f"通知内容は1〜{MAX_REMINDER_LENGTH}文字で指定してください。"
+        raise ArgumentError(message)
+    author = request.user if isinstance(request, Interaction) else request.author
+    return ReminderTable(
+        id=uuid.UUID(int=request.id), author=author.id, channel=request.channel.id, time=time, content=content.strip()
+    )
 
 
 class Notify(commands.Cog):
@@ -27,8 +43,18 @@ class Notify(commands.Cog):
 
     def __init__(self, bot: commands.Bot, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self.bot = bot
-        self.db = ReminderDatabase(session_factory)
         self.runtime_environment = get_runtime_environment()
+        self.db = DebugReminders() if self.runtime_environment.is_debug else ReminderDatabase(session_factory)
+
+    async def register(self, reminder: ReminderTable) -> str:
+        """保存結果を確認してから登録メッセージを組み立てる。"""
+        if reminder.time <= datetime.now(JST):
+            message = "通知時刻を過ぎています。未来の日時を指定してください。"
+            raise ArgumentError(message)
+        if not await self.db.add_reminder(reminder):
+            return "この依頼のリマインダーは登録済みです。"
+        note = " (開発用・通知なし)" if self.runtime_environment.is_debug else ""
+        return f"{reminder.time:%Y/%m/%d %H:%M} JST に {reminder.content} のリマインダーを設定しました。{note}"
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -59,7 +85,7 @@ class Notify(commands.Cog):
                 if des < now:
                     des = des.replace(year=now.year + 1)
             elif des < now:
-                des = des.replace(day=now.day + 1)
+                des += timedelta(days=1)
 
         elif match2 := self.pat2.match(option):
             hour, minute, content = match2.groups()
@@ -76,41 +102,19 @@ class Notify(commands.Cog):
             )
             raise ArgumentError(error_message)
 
-        if interaction.channel_id is None:
-            error_message = "チャンネル情報を取得できませんでした... 💦"
-            raise ArgumentError(error_message)
-        await interaction.response.send_message(f"{des.strftime('%m/%d %H:%M')} に {content} のリマインダーを設定しました！")
-        await self.db.add_reminder(interaction.user.id, interaction.channel_id, content, des)
+        result = await self.register(prepare_reminder(interaction, des, content))
+        await interaction.response.send_message(result, allowed_mentions=AllowedMentions.none())
 
     @reminder.command(name="list", description="登録されたリマインダーを表示します。")
     async def show_reminder(self, interaction: Interaction) -> None:
-        embed = make_simple_embed(
-            Colour.dark_blue(),
-            f"{interaction.user.display_name} の登録済リマインダー ⏰",
-        )
-
-        for count, rem in enumerate(
-            sorted(
-                [rem for rem in await self.db.get_all_reminders() if rem.author == interaction.user.id], key=lambda x: x.time
-            )
-        ):
-            embed.add_field(
-                name=f"No.{count}",
-                value=f"{rem.time.strftime('%m/%d %H:%M %z')} -> {rem.content}",
-                inline=False,
-            )
-        embed = add_timestamp_footer(self.bot, embed)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await show_reminders(interaction, self.db)
 
     @reminder.command(name="remove", description="登録されたリマインダーを削除します。")
     @app_commands.describe(indicator="リマインダーの番号を指定")
     async def remove_reminder(self, interaction: Interaction, indicator: str) -> None:
         if indicator.isdecimal() and len(indicator) <= MAX_REMINDER_INDEX_LENGTH:
             try:
-                rem = sorted(
-                    [rem for rem in await self.db.get_all_reminders() if rem.author == interaction.user.id],
-                    key=lambda x: x.time,
-                )[int(indicator)]
+                rem = (await self.db.get_all_reminders(interaction.user.id))[int(indicator)]
             except IndexError:
                 error_message = "指定した番号のリマインダーは存在しません... 💦"
                 raise ArgumentError(error_message) from None
@@ -125,10 +129,10 @@ class Notify(commands.Cog):
                 error_message = "指定した id のリマインダーは存在しません... 💦"
                 raise ArgumentError(error_message)
 
+        removed = await self.db.remove(rem.id, interaction.user.id)
         await interaction.response.send_message(
-            f"{rem.time.strftime('%m/%d %H:%M')} のリマインダー: {rem.content} を削除します 👌"
+            "リマインダーを削除しました。" if removed else "すでに削除または配送されています。", ephemeral=True
         )
-        await self.db.remove(rem.id)
 
     async def check_all(self, bot: commands.Bot) -> None:
         """現在の時刻に設定されたリマインダーがあれば、メッセージを送信して DB から削除します。"""
@@ -171,7 +175,9 @@ class Notify(commands.Cog):
                 f"<@{reminder.author}> {reminder.time:%H:%M} "
                 f"に設定されたリマインダー: {reminder.content} の送信に失敗していました... 💦"
             )
-        await channel.send(content)
+        await channel.send(
+            content, allowed_mentions=AllowedMentions(users=[Object(reminder.author)], roles=False, everyone=False)
+        )
 
 
 async def setup(bot: commands.Bot, session_factory: async_sessionmaker[AsyncSession]) -> None:

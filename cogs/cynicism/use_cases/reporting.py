@@ -84,6 +84,19 @@ class CynicismReportUseCases:
                 if delivery is not None and delivery.is_posted:
                     await self._post_or_update(period, record_empty=False)
 
+    def query_period(self, period_type: str, start: str | None) -> CynicismPeriod:
+        """照会対象の期間を解決する。previous は直近の終了済み期間を指す。"""
+        previous = start == "previous"
+        return self._resolve_period(period_type, None if previous else start, default_to_completed=previous)
+
+    async def ranking_summary(self, guild: discord.Guild, period: CynicismPeriod) -> str | dict:
+        """公開ランキングとして表示する範囲だけを会話に渡す。"""
+        ranking = await self.build_ranking_for(period, guild=guild)
+        if ranking.is_empty:
+            return build_empty_notice(period)
+        embed = build_ranking_embed(ranking, updated_at=datetime.datetime.now(JST))
+        return {"title": embed.title, "period": embed.description, "fields": embed.to_dict()["fields"]}
+
     async def ranking(self, interaction: Interaction, period_type: str, start: str | None) -> None:
         """指定期間のランキングをその場で集計して表示する。"""
         # 閲覧では今の順位を知りたいはずなので、既定を進行中の期間にする。
@@ -107,6 +120,10 @@ class CynicismReportUseCases:
     ) -> None:
         """指定メンバーの冷笑ポイント対象発言を、実行者だけにEmbedで紹介する。"""
         period = self._resolve_period(period_type, start, default_to_completed=False)
+        await self.show_member_messages(interaction, member, period)
+
+    async def show_member_messages(self, interaction: Interaction, member: discord.Member, period: CynicismPeriod) -> None:
+        """期間を固定し、コマンドと会話のボタンから同じ非公開の明細を返す。"""
         await interaction.response.defer(ephemeral=True, thinking=True)
         scope = channel_scope(self._runtime_environment)
         papyrus_user_id = self._bot.user.id if self._bot.user is not None else 0

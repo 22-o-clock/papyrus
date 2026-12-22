@@ -61,6 +61,11 @@ class Cynicism(commands.Cog):
         """実行環境に対応するスキーマへテーブルとインデックスを用意する。"""
         await self._database.initialize()
 
+    @property
+    def reports(self) -> CynicismReportUseCases:
+        """会話からの照会にも同じ集計範囲と表示処理を使う。"""
+        return self._report_use_cases
+
     async def cog_unload(self) -> None:
         """Cog終了時に発表確認ループを停止する。"""
         self.report_loop.cancel()
