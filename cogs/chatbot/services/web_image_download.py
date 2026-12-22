@@ -1,9 +1,10 @@
-"""画像検索結果の公開URLから、Discordに添付できる画像を取得します。"""
+"""Web画像検索結果とDiscordのEmbedプロキシから画像を取得します。"""
 
 import asyncio
 import base64
 import io
 import ipaddress
+import re
 import socket
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -12,6 +13,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 from PIL import Image, ImageOps
+from yarl import URL
 
 from cogs.chatbot.services.web_sources import web_url
 
@@ -20,6 +22,7 @@ MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_PIXELS = 16_000_000
 PREVIEW_EDGE = 1024
 _FORMATS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif"}
+_DISCORD_PROXY = re.compile(r"https://(?:images-ext-[0-9]+|media)\.discordapp\.net/")
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +73,9 @@ async def _download(session: aiohttp.ClientSession, url: str, limit: int) -> byt
     """認証情報やCookieを送らず、容量を確認しながら元の画像を読み込みます。"""
     if not web_url(url) or urlsplit(url).port not in (None, 80, 443):
         return None
-    async with session.get(url, allow_redirects=False) as response:
+    # Discordの署名付きパス内の %3D や %26 を復号すると、同じ画像でも401になる。
+    target = URL(url, encoded=True) if _DISCORD_PROXY.match(url) else url
+    async with session.get(target, allow_redirects=False) as response:
         if response.status != HTTPStatus.OK or (response.content_length or 0) > limit:
             logger.info("Skipped web image (status=%s)", response.status)
             return None
@@ -86,7 +91,7 @@ async def fetch_image(urls: tuple[str, ...], limit: int) -> DownloadedImage | No
     """原画像を優先し、失敗時は検索結果に含まれるサムネイルを試します。
 
     Args:
-        urls: OpenAIの画像検索結果に由来する候補URL。優先順に並べます。
+        urls: 画像検索結果またはDiscordの画像プロキシのURL。優先順に並べます。
         limit: Discord側の添付上限バイト数。
 
     Returns:
@@ -108,3 +113,13 @@ async def fetch_image(urls: tuple[str, ...], limit: int) -> DownloadedImage | No
             except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
                 logger.info("Failed to retrieve a web image")
     return None
+
+
+async def discord_image_input(url: str) -> str:
+    """Discordのプロキシ画像はURLを再解釈されないよう、取得できれば画像データで渡します。"""
+    if _DISCORD_PROXY.match(url) and (image := await fetch_image((url,), MAX_IMAGE_BYTES)):
+        if image.extension == "gif":
+            return image.preview
+        subtype = "jpeg" if image.extension == "jpg" else image.extension
+        return f"data:image/{subtype};base64,{base64.b64encode(image.content).decode('ascii')}"
+    return url

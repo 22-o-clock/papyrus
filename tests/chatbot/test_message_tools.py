@@ -3,7 +3,7 @@ import json
 import unittest
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
@@ -313,6 +313,17 @@ class EmbedToolsTest(unittest.IsolatedAsyncioTestCase):
         assistant = (await self.tools.snapshot(self.post)).as_input(include_media=False)
         self.assertEqual(assistant["role"], "assistant")
         self.assertEqual(json.loads(assistant["content"])["embeds"][0]["title"], "案内")
+
+    async def test_explicit_embed_fetch_uses_proxy_image_data(self) -> None:
+        """明示的に画像を再取得する場合もDiscordのプロキシを優先します。"""
+        proxy = "https://images-ext-1.discordapp.net/external/test"
+        self.post.embeds = [discord.Embed.from_dict({"image": {"url": "https://example.org/a.png", "proxy_url": proxy}})]
+        snapshot = await self.tools.snapshot(self.post)
+        args = {"channel_id": "10", "message_id": "42", "attachment_id": snapshot.embeds[0]["image"]["attachment_id"]}
+        with patch("cogs.chatbot.services.conversation_tools.discord_image_input", new=AsyncMock(return_value="data")) as fetch:
+            result = await self.tools.execute("get_attachment", json.dumps(args))
+        fetch.assert_awaited_once_with(proxy)
+        self.assertEqual(result, [{"type": "input_image", "image_url": "data"}])
 
     async def test_live_image_without_analysis_and_removal(self) -> None:
         args = {"channel_id": "10", "message_id": "42"}

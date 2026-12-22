@@ -21,6 +21,7 @@ dependencies = [
     "unidecode>=1.4.0",
     "openai-agents>=0.24.0",
     "pillow>=13.0.0",
+    "yarl>=1.25.1",
 ]
 
 [dependency-groups]

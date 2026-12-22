@@ -9,6 +9,7 @@ from unittest.mock import ANY, AsyncMock, Mock
 import discord
 from discord import Message, MessageReference
 
+from cogs.chatbot.services.conversation_tools import embed_image_id
 from cogs.chatbot.services.history_sync import get_history_sync_after
 from cogs.chatbot.services.message_delivery import reply_with_split_response, send_split_response
 from cogs.chatbot.services.response_policy import (
@@ -109,6 +110,32 @@ class StartupHistorySyncTest(unittest.IsolatedAsyncioTestCase):
             ANY,
         )
         use_cases._enqueue_long_term_memory.assert_not_awaited()  # noqa: SLF001
+
+
+class EmbedAnalysisTest(unittest.IsolatedAsyncioTestCase):
+    """プロキシURLに依存せず元の投稿と画像の対応を保ちます。"""
+
+    async def test_embed_images_prefer_proxy_and_keep_original_identity(self) -> None:
+        """通常添付と重複する画像を除き、画像とサムネイルを最大4枚解析します。"""
+        service = Mock(spec=ConversationUseCases)
+        service.attachment_use_cases = Mock()
+        service.attachment_use_cases.get_kind.return_value = "image"
+        service.short_term_message_repository = AsyncMock()
+        attachment = SimpleNamespace(id=21, url="file", filename="file.png", content_type="image/png")
+        embeds = [
+            discord.Embed.from_dict({"image": {"url": "file"}, "thumbnail": {"url": "a"}}),
+            discord.Embed.from_dict({"image": {"url": "b", "proxy_url": "proxy-b"}, "thumbnail": {"url": "c"}}),
+            discord.Embed.from_dict({"image": {"url": "d"}, "thumbnail": {"url": "e"}}),
+            discord.Embed.from_dict({"thumbnail": {"url": "a", "proxy_url": "proxy-a"}}),
+        ]
+        incoming = Mock(spec=Message, id=10, attachments=[attachment], embeds=embeds)
+        await ConversationUseCases._save_message_media(service, incoming)  # noqa: SLF001
+        stored = [call.args[0] for call in service.short_term_message_repository.save_attachment.await_args_list]
+        scheduled = service.attachment_use_cases.schedule.call_args_list
+        if [item.url for item in stored] != ["file", "a", "b", "c", "d"] or stored[1].id != embed_image_id(10, "a"):
+            self.fail("元URL・ID・添付順の対応が不正です")
+        if [call.kwargs["proxy_url"] for call in scheduled] != [None, "proxy-a", "proxy-b", None, None]:
+            self.fail("プロキシURLと元画像の対応が不正です")
 
 
 class BotRoleMentionTest(unittest.TestCase):

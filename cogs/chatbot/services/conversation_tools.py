@@ -13,6 +13,7 @@ from cogs.chatbot.repositories.member_alias import ChatbotMemberAliasRepository
 from cogs.chatbot.repositories.memory_document import ChatbotMemoryDocumentRepository
 from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessageRepository, ChatbotStoredAttachment
 from cogs.chatbot.services.member_profile import PROFILE_IMAGES, member_profile
+from cogs.chatbot.services.web_image_download import discord_image_input
 
 DEFAULT_MESSAGE_LIMIT = 50
 MESSAGE_LIMIT = 100
@@ -40,14 +41,22 @@ def _embed_data(message: discord.Message) -> list[dict[str, Any]]:
     return result
 
 
+def embed_media_by_id(embeds: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Embed画像をID別にまとめ、同一画像ではプロキシURLのある情報を優先します。"""
+    result: dict[int, dict[str, Any]] = {}
+    for embed in embeds:
+        for key in ("image", "thumbnail"):
+            media = embed.get(key)
+            if media and "attachment_id" in media and media.get("url"):
+                image_id = int(media["attachment_id"])
+                if image_id not in result or not result[image_id].get("proxy_url"):
+                    result[image_id] = media
+    return result
+
+
 def _embed_urls(embeds: list[dict[str, Any]]) -> dict[int, str]:
     """現在のEmbedに残っている画像の取得先を返します。"""
-    return {
-        int(media["attachment_id"]): media.get("proxy_url") or media["url"]
-        for embed in embeds
-        for key in ("image", "thumbnail")
-        if (media := embed.get(key)) and "attachment_id" in media
-    }
+    return {key: media.get("proxy_url") or media["url"] for key, media in embed_media_by_id(embeds).items()}
 
 
 def function(name: str, description: str, properties: dict[str, Any]) -> dict[str, Any]:
@@ -471,7 +480,7 @@ class ConversationTools:
         snapshot = await self.snapshot(message)
         attachment_id = int(args["attachment_id"])
         if attachment_id < 0 and (url := _embed_urls(snapshot.embeds).get(attachment_id)):
-            return [{"type": "input_image", "image_url": url}]
+            return [{"type": "input_image", "image_url": await discord_image_input(url)}]
         attachment = next((a for a in snapshot.attachments if a.attachment_id == attachment_id), None)
         if attachment is None:
             error_message = "添付が削除されたか、指定した投稿に存在しません。"
