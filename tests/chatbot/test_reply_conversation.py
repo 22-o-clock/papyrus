@@ -18,7 +18,7 @@ from openai.types.responses import (
     ResponseOutputMessage,
     ResponseOutputText,
 )
-from openai.types.responses.response_output_text import AnnotationContainerFileCitation
+from openai.types.responses.response_output_text import AnnotationContainerFileCitation, AnnotationURLCitation
 
 from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, ReplyConversation
 from cogs.chatbot.services.conversation_agent import build_agent_tools
@@ -479,7 +479,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
         self.tools.snapshot.return_value = message(4, 3, assistant=True)
         result = answer()
         part = cast("Any", result.output[0]).content[0]
-        part.text = "資料 [表](sandbox:/mnt/data/data.xlsx) [参考](https://example.com)"
+        part.text = "資料 [表](sandbox:/mnt/data/data.xlsx) [参考](https://example.com)\n受付は金曜。開催は日曜。"
         part.annotations = [
             citation("first", "../data.xlsx"),
             citation("first", "../data.xlsx"),
@@ -487,6 +487,13 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             citation("lost", "lost.csv"),
             citation("bad", "bad.exe"),
             citation("second", "data.xlsx"),
+            AnnotationURLCitation(
+                type="url_citation",
+                start_index=part.text.index("受付"),
+                end_index=part.text.index("開催"),
+                title="募集要項",
+                url="https://example.com/entry",
+            ),
         ]
         self.responses.create.return_value = result
         async with AsyncOpenAI(
@@ -501,6 +508,7 @@ class ReplyConversationTest(unittest.IsolatedAsyncioTestCase):
             self.fail("添付付き返信が送られていません")
         text = sent.args[0]
         ensure("sandbox:" not in text and "[参考](https://example.com)" in text)
+        ensure("受付は金曜。 [募集要項](https://example.com/entry)開催は日曜。" in text)
         ensure("上限" in text and "取得できません" in text and "対応していない" in text)
         ensure([f.filename for f in sent.kwargs["files"]] == ["data.xlsx", "data-2.xlsx"])
         ensure("PRIVATE FILE" not in self.repository.turns[4].model_dump_json())

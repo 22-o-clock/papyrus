@@ -10,30 +10,11 @@ from agents.tool_context import ToolContext
 from openai import APIError, AsyncOpenAI
 from openai.types.responses import Response
 
-from cogs.chatbot.constants import DISCORD_RESPONSE_CHUNK_LENGTH
 from cogs.chatbot.models.reply_conversation import ReplyConversation
 from cogs.chatbot.observability import observe_chatbot_api_call
-from core.tools.discord_markdown import discord_length
+from cogs.chatbot.services.web_sources import web_url
 
 MAX_IMAGES = 3
-MAX_URL_LENGTH = DISCORD_RESPONSE_CHUNK_LENGTH - 2  # 掲載元のURLを囲む山括弧の分を確保。
-
-
-def _web_url(value: object) -> str | None:
-    """Discordに渡せる公開用のHTTP(S) URLだけを受け付けます。"""
-    if (
-        not isinstance(value, str)
-        or discord_length(value) > MAX_URL_LENGTH
-        or any(not c.isprintable() or c.isspace() or c in "<>\\" for c in value)
-    ):
-        return None
-    try:
-        url = urlsplit(value)
-        if url.scheme in {"https", "http"} and url.hostname and url.username is None:
-            return value
-    except ValueError:
-        return None
-    return None
 
 
 class WebImages:
@@ -53,8 +34,8 @@ class WebImages:
             for result in item.model_dump().get("results") or []:
                 if not isinstance(result, dict) or result.get("type") != "image_result":
                     continue
-                source = _web_url(result.get("source_website_url"))
-                image = _web_url(result.get("image_url")) or _web_url(result.get("thumbnail_url"))
+                source = web_url(result.get("source_website_url"))
+                image = web_url(result.get("image_url")) or web_url(result.get("thumbnail_url"))
                 if not source or not image or image in self._seen:
                     continue
                 self._seen.add(image)

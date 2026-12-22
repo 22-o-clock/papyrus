@@ -86,6 +86,13 @@ def _link(label: str, target: str, end: str, stats: FormatStats) -> str:
     return f"{cleaned} <{url}>" if cleaned.strip() else f"<{url}>"
 
 
+def protected_ranges(text: str) -> Iterator[tuple[int, int, str | None]]:
+    """挿入で壊れるコード・リンクなどの範囲と、リンクの場合はそのURLを返します。"""
+    for match in _TOKENS.finditer(text, timeout=0.5):
+        target = match["target"] or match["url"]
+        yield match.start(), match.end(), target.strip("<>") if target else None
+
+
 def normalize_links(content: str) -> str:
     """コードや直接記載されたURLを維持し、本文中のリンクだけを整えます。"""
     if "](" not in content:
