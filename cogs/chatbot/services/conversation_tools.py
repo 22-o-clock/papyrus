@@ -1,5 +1,6 @@
 import hashlib
 import json
+from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
 
@@ -10,10 +11,11 @@ from cogs.chatbot.models.message_search import SEARCH_MAX_OFFSET, MessageSearch
 from cogs.chatbot.models.reply_conversation import ConversationAttachment, ConversationMessage, FileInputBudget
 from cogs.chatbot.repositories.member_alias import ChatbotMemberAliasRepository
 from cogs.chatbot.repositories.memory_document import ChatbotMemoryDocumentRepository
-from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessageRepository
+from cogs.chatbot.repositories.short_term_message import ChatbotShortTermMessageRepository, ChatbotStoredAttachment
 from cogs.chatbot.services.member_profile import PROFILE_IMAGES, member_profile
 
-MESSAGE_LIMIT = 50
+DEFAULT_MESSAGE_LIMIT = 50
+MESSAGE_LIMIT = 100
 SEARCH_INDEX_PENDING = 110000
 
 
@@ -128,7 +130,7 @@ FUNCTION_TOOLS = [
                 "type": ["integer", "null"],
                 "minimum": 1,
                 "maximum": MESSAGE_LIMIT,
-                "description": "nullなら20件。最大50件。",
+                "description": f"nullなら{DEFAULT_MESSAGE_LIMIT}件。最大{MESSAGE_LIMIT}件。",
             },
             "before": {"type": ["string", "null"], "description": "追加取得する場合、このメッセージIDより前。"},
         },
@@ -207,6 +209,10 @@ class ConversationTools:
 
         """
         stored = {a.id: a for a in await self.messages.get_attachments([message.id])}
+        return self._snapshot(message, stored)
+
+    def _snapshot(self, message: discord.Message, stored: dict[int, ChatbotStoredAttachment]) -> ConversationMessage:
+        """現在の投稿に、その投稿の保存済み添付解析だけを組み合わせます。"""
         attachments = []
         for attachment in message.attachments:
             kind = "image" if (attachment.content_type or "").startswith("image/") else "file"
@@ -349,36 +355,41 @@ class ConversationTools:
             時系列順の投稿と次回指定できるnext_beforeを含むJSON。添付URLは省きます。
 
         Raises:
-            ValueError: 取得件数が1〜50件の整数でない場合。
+            ValueError: 取得件数が1〜100件の整数でない場合。
 
         """
+        limit = integer_argument(args, "limit", DEFAULT_MESSAGE_LIMIT, 1, MESSAGE_LIMIT)
         channel = await self.channel(int(args["channel_id"]))
-        limit = args.get("limit") if args.get("limit") is not None else 20
-        if type(limit) is not int or not 1 <= limit <= MESSAGE_LIMIT:
-            error_message = "取得件数は1〜50件です。"
-            raise ValueError(error_message)
         before = discord.Object(id=int(args["before"])) if args.get("before") else None
-        messages = [await self.snapshot(m) async for m in channel.history(limit=limit, before=before)]
+        messages = [m async for m in channel.history(limit=limit, before=before)]
+        messages.reverse()
         return json.dumps(
             {
-                "messages": [m.model_dump(exclude={"attachments": {"__all__": {"url"}}}) for m in reversed(messages)],
-                "next_before": str(messages[-1].message_id) if messages else None,
+                "messages": await self._message_data(messages, include_links=False),
+                "next_before": str(messages[0].id) if messages else None,
             },
             ensure_ascii=False,
         )
 
-    async def _message_data(self, message: discord.Message) -> dict[str, Any]:
-        """投稿本文・添付概要・参照リンクを返します。"""
-        snapshot = await self.snapshot(message)
-        data = snapshot.model_dump(exclude={"attachments": {"__all__": {"url"}}})
-        data["url"] = message.jump_url
-        return data
+    async def _message_data(self, messages: list[discord.Message], *, include_links: bool = True) -> list[dict[str, Any]]:
+        """取得済みの投稿の添付解析を一括で読み込み、指定順で本文と概要を返します。"""
+        stored: dict[int, dict[int, ChatbotStoredAttachment]] = defaultdict(dict)
+        for attachment in await self.messages.get_attachments([m.id for m in messages]):
+            stored[attachment.message_id][attachment.id] = attachment
+        results = []
+        for message in messages:
+            snapshot = self._snapshot(message, stored[message.id])
+            data = snapshot.model_dump(exclude={"attachments": {"__all__": {"url"}}})
+            if include_links:
+                data["url"] = message.jump_url
+            results.append(data)
+        return results
 
     async def _message(self, args: dict[str, Any]) -> str:
         """現在閲覧できる指定投稿を直接取得します。"""
         channel = await self.channel(int(args["channel_id"]))
         message = await channel.fetch_message(int(args["message_id"]))
-        return json.dumps(await self._message_data(message), ensure_ascii=False)
+        return json.dumps((await self._message_data([message]))[0], ensure_ascii=False)
 
     async def _context(self, args: dict[str, Any]) -> str:
         """起点とその前後を取得し、時系列順で返します。"""
@@ -392,7 +403,7 @@ class ConversationTools:
         after = [m async for m in channel.history(limit=after_limit, after=anchor, oldest_first=True)] if after_limit else []
         messages = [*reversed(before), anchor, *after]
         return json.dumps(
-            {"anchor_message_id": str(anchor.id), "messages": [await self._message_data(m) for m in messages]},
+            {"anchor_message_id": str(anchor.id), "messages": await self._message_data(messages)},
             ensure_ascii=False,
         )
 
@@ -426,13 +437,13 @@ class ConversationTools:
                 except (discord.NotFound, discord.Forbidden, ValueError, TypeError):
                     unavailable.add(str(message_id))
                     continue
-                results.append(await self._message_data(message))
+                results.append(message)
         next_offset = params["offset"] + params["limit"]
         has_more = next_offset < data["total_results"]
         return json.dumps(
             {
                 "status": "completed",
-                "messages": results,
+                "messages": await self._message_data(results),
                 "total_results": data["total_results"],
                 "next_offset": next_offset if has_more and next_offset <= SEARCH_MAX_OFFSET else None,
                 "pagination_limited": has_more and next_offset > SEARCH_MAX_OFFSET,

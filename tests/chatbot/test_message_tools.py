@@ -14,7 +14,17 @@ from cogs.chatbot.services.conversation_tools import ConversationTools
 
 def post(number: int) -> SimpleNamespace:
     """投稿の取得順序を検証できるテストデータを返します。"""
-    return SimpleNamespace(id=number, jump_url=f"https://discord.com/channels/1/10/{number}")
+    return SimpleNamespace(
+        id=number,
+        channel=SimpleNamespace(id=10),
+        author=SimpleNamespace(id=30, display_name="person"),
+        created_at=discord.utils.snowflake_time(number),
+        content=f"text {number}",
+        reference=None,
+        embeds=[],
+        attachments=[],
+        jump_url=f"https://discord.com/channels/1/10/{number}",
+    )
 
 
 def history(**kwargs: Any) -> Any:  # noqa: ANN401
@@ -29,24 +39,13 @@ class MessageToolsTest(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         self.request = AsyncMock()
+        self.messages = Mock(get_attachments=AsyncMock(return_value=[]))
         guild = SimpleNamespace(id=1, me=None, _state=SimpleNamespace(http=SimpleNamespace(request=self.request)))
         self.tools: Any = ConversationTools(
-            cast("Any", guild), cast("Any", None), cast("Any", None), Mock(user=SimpleNamespace(id=20)), cast("Any", None)
+            cast("Any", guild), self.messages, cast("Any", None), Mock(user=SimpleNamespace(id=20)), cast("Any", None)
         )
         self.channel = SimpleNamespace(id=10, fetch_message=AsyncMock(side_effect=post), history=Mock(side_effect=history))
         self.tools.channel = AsyncMock(return_value=self.channel)
-
-        async def snapshot(value: SimpleNamespace) -> ConversationMessage:
-            return ConversationMessage(
-                message_id=value.id,
-                channel_id=10,
-                author_id=30,
-                author_name="person",
-                created_at="2026-01-01T00:00:00Z",
-                content=f"text {value.id}",
-            )
-
-        self.tools.snapshot = AsyncMock(side_effect=snapshot)
 
     async def execute(self, name: str, **args: Any) -> Any:  # noqa: ANN401
         """登録されたツールをJSON経由で呼び出します。"""
@@ -59,6 +58,54 @@ class MessageToolsTest(unittest.IsolatedAsyncioTestCase):
         calls = self.channel.history.call_args_list
         self.assertFalse(calls[0].kwargs["oldest_first"])
         self.assertTrue(calls[1].kwargs["oldest_first"])
+        self.messages.get_attachments.assert_awaited_once_with([8, 9, 10, 11, 12])
+
+    async def test_history_default_and_full_page(self) -> None:
+        """既定50件、最大100件の時系列と次ページの境界を確認します。"""
+        await self.execute("get_messages", channel_id="10", limit=None)
+        self.channel.history.assert_called_once_with(limit=50, before=None)
+        page = AsyncMock()
+        page.__aiter__.return_value = [post(i) for i in range(200, 100, -1)]
+        self.channel.history.side_effect = None
+        self.channel.history.return_value = page
+        self.messages.get_attachments.reset_mock()
+        result = await self.execute("get_messages", channel_id="10", limit=100, before="201")
+        self.assertEqual(self.channel.history.call_args.kwargs["limit"], 100)
+        self.assertEqual(self.channel.history.call_args.kwargs["before"].id, 201)
+        self.assertEqual([m["message_id"] for m in result["messages"]], list(range(101, 201)))
+        self.assertEqual(result["next_before"], "101")
+        self.messages.get_attachments.assert_awaited_once_with(list(range(101, 201)))
+
+    async def test_context_default_and_maximum(self) -> None:
+        """前後の既定件数を維持し、両側で100件ずつ要求できます。"""
+        for limit, expected in ((None, 10), (100, 100)):
+            self.channel.history.reset_mock()
+            await self.execute("get_message_context", channel_id="10", message_id="10", before_limit=limit, after_limit=limit)
+            self.assertEqual([call.kwargs["limit"] for call in self.channel.history.call_args_list], [expected, expected])
+
+    async def test_limits_rejected_before_fetching(self) -> None:
+        """履歴と前後取得の上限を超えた場合はDiscordを呼び出しません。"""
+        with self.assertRaises(ValueError):
+            await self.execute("get_messages", channel_id="10", limit=101)
+        for key in ("before_limit", "after_limit"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                await self.execute("get_message_context", channel_id="10", message_id="10", **{key: 101})
+        self.tools.channel.assert_not_awaited()
+
+    async def test_context_matches_attachment_summaries_by_message(self) -> None:
+        """一括取得した解析を元投稿に対応付け、添付のURLは省きます。"""
+        anchor = post(10)
+        anchor.attachments = [SimpleNamespace(id=21, filename="data.png", content_type="image/png", url="private", size=8)]
+        self.channel.fetch_message.side_effect = None
+        self.channel.fetch_message.return_value = anchor
+        self.messages.get_attachments.return_value = [
+            SimpleNamespace(message_id=10, id=21, summary="target", important_text=""),
+            SimpleNamespace(message_id=9, id=21, summary="other", important_text=""),
+        ]
+        result = await self.execute("get_message_context", channel_id="10", message_id="10")
+        attachment = result["messages"][2]["attachments"][0]
+        self.assertEqual(attachment["summary"], "target")
+        self.assertNotIn("url", attachment)
 
     async def test_zero_context_only_returns_anchor(self) -> None:
         result = await self.execute("get_message_context", channel_id="10", message_id="10", before_limit=0, after_limit=0)
