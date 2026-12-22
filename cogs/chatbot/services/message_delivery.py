@@ -1,10 +1,15 @@
-from collections.abc import Sequence
+import io
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from logging import getLogger
 
 import discord
 from discord import Message
 
 from cogs.chatbot.constants import DISCORD_RESPONSE_CHUNK_LENGTH
-from cogs.chatbot.services.discord_markdown import normalize_links
+from cogs.chatbot.services.discord_markdown import CannotSplitError, format_discord_messages
+
+logger = getLogger(__name__)
 
 # Discordの25 MiBのリクエスト上限から本文とmultipartヘッダーの分を確保する。
 MAX_REPLY_FILE_BYTES = 25 * 1024 * 1024 - 64 * 1024
@@ -28,27 +33,32 @@ def _file_batches(files: Sequence[discord.File]) -> list[list[discord.File]]:
 
 
 def split_discord_response(content: str, maximum_length: int = DISCORD_RESPONSE_CHUNK_LENGTH) -> list[str]:
-    """応答を改行位置優先でDiscordへ送信可能な長さに分割します。"""
-    if maximum_length < 1:
-        error_message = "maximum_length must be greater than zero"
-        raise ValueError(error_message)
-    if not content:
-        return []
-    chunks: list[str] = []
-    remaining = normalize_links(content)
-    while len(remaining) > maximum_length:
-        split_at = remaining.rfind("\n", 0, maximum_length + 1)
-        split_at = maximum_length if split_at <= 0 else split_at + 1
-        chunks.append(remaining[:split_at])
-        remaining = remaining[split_at:]
-    if remaining:
-        chunks.append(remaining)
-    return chunks
+    """応答の書式を維持しながらDiscordへ送信可能な長さに分割します。"""
+    return format_discord_messages(content, maximum_length)
+
+
+@contextmanager
+def _prepare_text(content: str) -> Generator[tuple[list[str], list[discord.File]]]:
+    """単体で長すぎるURLなどを含む場合は、原文をUTF-8の添付で届けます。"""
+    try:
+        chunks = split_discord_response(content)
+    except CannotSplitError:
+        logger.warning("Discord response requires a plain text attachment")
+        file = discord.File(io.BytesIO(content.encode("utf-8")), filename="papyrus-response.txt")
+        try:
+            yield ["書式を保ったまま分割できないため、回答全文をテキストで添付します。"], [file]
+        finally:
+            file.close()
+    else:
+        yield chunks, []
 
 
 async def send_split_response(channel: discord.abc.Messageable, content: str) -> list[Message]:
     """長文応答を分割し、同じチャンネルへ順番に送信します。"""
-    return [await channel.send(chunk, suppress_embeds=True) for chunk in split_discord_response(content)]
+    with _prepare_text(content) as (chunks, files):
+        if files:
+            return [await channel.send(chunks[0], files=files, suppress_embeds=True)]
+        return [await channel.send(chunk, suppress_embeds=True) for chunk in chunks]
 
 
 async def reply_with_split_response(
@@ -65,7 +75,14 @@ async def reply_with_split_response(
         送信したメッセージを順番に返します。
 
     """
-    chunks = split_discord_response(content)
+    with _prepare_text(content) as (chunks, extra_files):
+        return await _reply_batches(target, chunks, [*extra_files, *files])
+
+
+async def _reply_batches(
+    target: discord.PartialMessage | Message, chunks: list[str], files: Sequence[discord.File]
+) -> list[Message]:
+    """整形済みの本文と添付を順番に送信します。"""
     file_batches = _file_batches(files)
     reply_target = target
     sent_messages: list[Message] = []

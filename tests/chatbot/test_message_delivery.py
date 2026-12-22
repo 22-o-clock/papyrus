@@ -11,6 +11,24 @@ from cogs.chatbot.services.message_delivery import reply_with_split_response
 
 
 class MessageDeliveryTest(IsolatedAsyncioTestCase):
+    async def test_oversized_url_preserves_response_and_other_files(self) -> None:
+        """URL単体が上限を超える場合は原文を添付し、元の添付も維持します。"""
+        content = "資料 [参照](https://example.org/file?q=" + "x" * DISCORD_RESPONSE_CHUNK_LENGTH + ")"
+        existing = discord.File(io.BytesIO(b"data"), filename="report.csv")
+        target = SimpleNamespace(reply=AsyncMock())
+        try:
+            with self.assertLogs("cogs.chatbot.services.message_delivery", level="WARNING") as logs:
+                await reply_with_split_response(cast("Any", target), content, files=[existing])
+            target.reply.assert_awaited_once()
+            call = target.reply.await_args
+            fallback, original = call.kwargs["files"]
+            if original is not existing or fallback.filename != "papyrus-response.txt":
+                self.fail("添付が欠けています")
+            if fallback.fp.getvalue().decode("utf-8") != content or "https" in call.args[0] or "https" in logs.output[0]:
+                self.fail("原文が保持されていないか、分割できないURLが本文またはログに含まれています")
+        finally:
+            existing.close()
+
     async def test_split_by_total_bytes_preserves_file_positions(self) -> None:
         """本文や件数が上限内でも合計容量が大きい場合は分割します。"""
         second = SimpleNamespace(reply=AsyncMock())
