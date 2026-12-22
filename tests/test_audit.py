@@ -84,14 +84,39 @@ class AuditLogMessageTest(unittest.IsolatedAsyncioTestCase):
                 if not content.startswith(expected + message.content + "\n") or not content.endswith(f"]({message.jump_url})"):
                     self.fail(content)
 
-    async def test_preserves_plain_reply_and_neutralizes_quoted_urls(self) -> None:
-        """通常の引用は単一リンクのまま、引用内のURLはリンク先にしない。"""
+    async def test_shows_domains_before_truncating_reply_preview(self) -> None:
+        """URLをドメインにしてから引用し、リンク先は返信元の投稿に保つ。"""
         url = "https://discord.com/channels/1/2/456"
-        for text, preview in (("通常の\n引用", "通常の引用"), ("[a](HTTPS://t.co)", r"\[a\](HTTPS: //t.co)")):
+        for text, preview in (
+            ("通常の\n引用", "通常の引用"),
+            ("https://www.example.com/article/123456?x=1#top", "example.com"),
+            ("記事「HTTP://WWW.News.Example.org:8080/path」", "記事「news.example.org」"),
+            ("[a](HTTPS://t.co)", r"\[a\](t.co)"),
+            ("https://a.com/ と https://b.com/", "a.com と b.com"),
+            ("https://www.research-center.example.com/report", "research-center.example.com"),
+            ("参考 https://research-center.example.com/report 続き", "参考 research-center.example.com…"),
+            ("あ" * 19 + "https://example.com/", "あ" * 19 + "example.com"),
+            ("あ" * 20 + "https://example.com/", "あ" * 20 + "…"),
+            ("https://example.com/ " + "あ" * 9, "example.com " + "あ" * 8 + "…"),
+            ("https://" + "a" * 300, "【リンク】"),
+            ("https://[invalid", "【リンク】"),
+        ):
             with self.subTest(text=text):
                 prefix, _ = await fetch_reply_prefix(self._reply("member", text))
                 if prefix != f"> [***in reply to @member:*** {preview}]({url})\n":
                     self.fail(prefix)
+
+    async def test_keeps_reply_target_and_body_with_urls_and_emoji(self) -> None:
+        """表示名と引用文のURLだけを短縮し、絵文字を挟んでも元投稿へリンクする。"""
+        url = "https://discord.com/channels/1/2/456"
+        message = self._reply("https://www.example.net", "確認🍎https://www.example.com/news")
+        message.content = "本文 https://www.example.com/news"
+        expected = f"> [***in reply to @example.net:*** 確認]({url})🍎[example.com]({url})\n{message.content}\n"
+        for event in Event:
+            with self.subTest(event=event):
+                content = (await create_webhook_log_message(message, event))["content"]
+                if not content.startswith(expected):
+                    self.fail(content)
 
     async def test_keeps_complete_emoji_at_preview_limit(self) -> None:
         """引用末尾の絵文字を途中で切らず、省略記号も返信元にリンクする。"""

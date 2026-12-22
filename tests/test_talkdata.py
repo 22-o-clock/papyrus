@@ -78,7 +78,7 @@ class HistoryTest(unittest.IsolatedAsyncioTestCase):
         self.interaction.followup.send.assert_awaited_once()
         content = self.interaction.followup.send.await_args.args[0]
         url = "https://discord.com/channels/1/2/123"
-        expected = f"> [***in reply to @member:*** 前]({url})🍎[後 https: //ex.com]({url})\n{self.message.content}"
+        expected = f"> [***in reply to @member:*** 前]({url})🍎[後 ex.com]({url})\n{self.message.content}"
         if expected not in content:
             self.fail(content)
 

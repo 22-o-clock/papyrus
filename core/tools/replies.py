@@ -1,7 +1,7 @@
 """コピー・監査ログ・履歴で使う返信元の取得と引用表示。"""
 
-from itertools import islice
 from logging import getLogger
+from urllib.parse import urlsplit
 
 import discord
 import regex
@@ -10,19 +10,48 @@ from core.tools.discord_markdown import link_around_emoji
 
 logger = getLogger(__name__)
 REPLY_PREVIEW_LENGTH = 20
-_PREVIEW_CHARACTER = regex.compile(r"<a?:\w+:\d+>|\X")
+_MAX_HOST_LENGTH = 253
+_PREVIEW_TOKEN = regex.compile(
+    r"(?P<url>(?i:https?://)(?:[^\s<>`()「」『』\uff08\uff09、。！？\p{Emoji_Presentation}]++|\([^()\s<>]*\))*+)"
+    r"|<a?:\w+:\d+>|\X"
+)
 UNAVAILABLE_REPLY_PREFIX = "> ***in reply to an unavailable message***\n"
+
+
+def _preview_domain(url: str) -> str:
+    """引用内のURLから先頭のwww.を除いたホスト名だけを残す。"""
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        host = None
+    domain = (host or "").removeprefix("www.")
+    return domain if domain and len(domain) <= _MAX_HOST_LENGTH else "【リンク】"
+
+
+def _preview_text(text: str, limit: int | None = None) -> str:
+    """引用中のURLをドメインに置き換え、ドメインや絵文字の途中では切らない。"""
+    parts = []
+    length = 0
+    for token in _PREVIEW_TOKEN.finditer(text):
+        if limit is not None and length >= limit:
+            parts.append("…")
+            break
+        if token["url"]:
+            domain = _preview_domain(token[0])
+            parts.append(domain)
+            length += len(domain)
+        else:
+            parts.append(token[0])
+            length += 1
+    return "".join(parts)
 
 
 def format_reply_prefix(name: str, text: str, url: str) -> str:
     """複合絵文字とカスタム絵文字をそれぞれ1文字として引用し、返信元へのリンクを付ける。"""
-    characters = _PREVIEW_CHARACTER.finditer(text)
-    preview = "".join(m[0] for m in islice(characters, REPLY_PREVIEW_LENGTH))
-    if next(characters, None):
-        preview += "…"
+    # PC版Discordでは空白を挟んだURLも返信元リンクを壊すため、切り詰める前に変換する。
+    name = _preview_text(name)
+    preview = _preview_text(text, REPLY_PREVIEW_LENGTH)
     label = f"***in reply to @{name}:*** {preview}".replace("\n", "").replace("\r", "").rstrip()
-    # 引用中のURLが返信元リンクを壊さないよう、表示名も含めて無効化する。
-    label = regex.sub(r"(?i)(https?):/", r"\1: /", label)
     return f"> {link_around_emoji(label, url)}\n"
 
 
