@@ -2,8 +2,8 @@
 import unittest
 
 from cogs.chatbot.constants import DISCORD_RESPONSE_CHUNK_LENGTH
-from cogs.chatbot.services.discord_markdown import normalize_links
 from cogs.chatbot.services.message_delivery import split_discord_response
+from core.tools.discord_markdown import normalize_links
 
 POST = "https://discord.com/channels/1/2/3"
 OTHER = "https://discord.com/channels/1/4/5"
@@ -96,7 +96,7 @@ class DiscordLinkTest(unittest.TestCase):
         self.assertEqual(normalize_links(f'[参照]({POST} "title")'), f"[参照]({POST})")
 
     def test_logs_counts_without_message_or_url(self) -> None:
-        with self.assertLogs("cogs.chatbot.services.discord_markdown", level="INFO") as logs:
+        with self.assertLogs("core.tools.discord_markdown", level="INFO") as logs:
             normalize_links(f"[「非公開🍎」]({POST}) [資料]({OTHER}")
         self.assertIn("normalized=2 fallback=1", logs.output[0])
         self.assertNotIn("非公開", logs.output[0])

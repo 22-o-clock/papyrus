@@ -1,4 +1,4 @@
-"""Chatbotの回答に含まれるDiscordの書式とリンクを扱います。"""
+"""Discordの投稿に含まれる書式とリンクを扱います。"""
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -78,7 +78,7 @@ def _link(label: str, target: str, end: str, stats: FormatStats) -> str:
     if end and valid and "(" not in url and ")" not in url and cleaned.strip():
         if not _EMOJI.search(cleaned):
             return f"[{cleaned}]({target})"
-        linked = _link_around_emoji(cleaned, target)
+        linked = link_around_emoji(cleaned, target)
         if f"]({target})" in linked:
             return linked
     stats.fallback += 1
@@ -203,8 +203,8 @@ def _link_runs(text: str, target: str, code: str = "") -> str:
     return "".join(_text_link(part, target, code) if i % 2 == 0 else part for i, part in enumerate(_EMOJI.split(text)))
 
 
-def _link_around_emoji(label: str, target: str) -> str:
-    """装飾をまたぐときはその内側で分割し、絵文字の並びを維持します。"""
+def link_around_emoji(label: str, target: str) -> str:
+    """URLを含まない表示文のうち、絵文字以外の部分に同じリンクを付けます。"""
     parts = []
     pending = []
     for span in _group(label):
@@ -216,14 +216,14 @@ def _link_around_emoji(label: str, target: str) -> str:
         marker = span.marker
         inner = span.text[len(marker) : -len(marker)]
         if span.kind == "style":
-            parts.append(marker + _link_around_emoji(inner, target) + marker)
+            parts.append(marker + link_around_emoji(inner, target) + marker)
         else:
             parts.append(_link_runs(inner, target, marker))
     parts.append(_link_runs("".join(pending), target))
     return "".join(parts)
 
 
-def _size(text: str) -> int:
+def discord_length(text: str) -> int:
     """絵文字などのサロゲートペアも考慮して送信文字数を安全側に見積もります。"""
     return len(text.encode("utf-16-le")) // 2 if not text.isascii() else len(text)
 
@@ -250,14 +250,14 @@ def _pack(pieces: Iterable[str], limit: int) -> list[str]:
     buffer: list[str] = []
     used = 0
     for piece in pieces:
-        size = _size(piece)
+        size = discord_length(piece)
         if size > limit:
             raise CannotSplitError
         while used + size > limit:
             cut = _boundary(buffer)
             chunks.append("".join(buffer[:cut]))
             buffer = buffer[cut:]
-            used = sum(map(_size, buffer))
+            used = sum(map(discord_length, buffer))
         buffer.append(piece)
         used += size
     if buffer:
@@ -278,7 +278,7 @@ def _code_chunks(span: _Span, limit: int) -> Iterator[str]:
         else:
             opening += "\n"
         closing = "\n" + marker
-    capacity = limit - _size(opening + closing)
+    capacity = limit - discord_length(opening + closing)
     if capacity < 1 or not body:
         raise CannotSplitError
     for part in _pack(_GRAPHEME.findall(body), capacity):
@@ -291,7 +291,7 @@ def _pieces(spans: Iterable[_Span], limit: int) -> Iterator[str]:
     for span in spans:
         if span.kind == "text":
             yield from _GRAPHEME.findall(span.text)
-        elif _size(span.text) <= limit:
+        elif discord_length(span.text) <= limit:
             yield span.text
         elif span.kind == "style":
             capacity = limit - 2 * len(span.marker)
@@ -327,7 +327,7 @@ def format_discord_messages(content: str, maximum_length: int) -> list[str]:
         raise ValueError(message)
     try:
         text = normalize_links(content)
-        if _size(text) <= maximum_length:
+        if discord_length(text) <= maximum_length:
             return [text] if text.strip() else []
         chunks = _pack(_pieces(_group(text), maximum_length), maximum_length)
     except TimeoutError as exc:

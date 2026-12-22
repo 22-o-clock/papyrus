@@ -7,7 +7,7 @@ import discord
 from discord import Message
 
 from cogs.chatbot.constants import DISCORD_RESPONSE_CHUNK_LENGTH
-from cogs.chatbot.services.discord_markdown import CannotSplitError, format_discord_messages
+from core.tools.discord_markdown import CannotSplitError, format_discord_messages
 
 logger = getLogger(__name__)
 
