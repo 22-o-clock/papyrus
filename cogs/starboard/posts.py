@@ -11,7 +11,7 @@ from PIL import Image
 from core.tools.discord_markdown import discord_length, link_around_emoji
 from core.tools.replies import REPLY_PREVIEW_LENGTH, reply_preview
 
-MIN_PEOPLE = 5
+DEFAULT_THRESHOLD = 5
 MAX_TEXT = 1200
 MAX_FORMATTED_TEXT = 3000
 QUOTE_PREVIEW_LENGTH = 35
@@ -59,19 +59,19 @@ def can_share(source: Channel, target: Channel, *, role_id: int | None = None) -
     return all(not target.permissions_for(member).view_channel or readable(source, member) for member in guild.members)
 
 
-def candidate(message: discord.Message) -> bool:
+def candidate(message: discord.Message, threshold: int = DEFAULT_THRESHOLD) -> bool:
     """履歴走査時、人数の上限が基準未満の投稿ではユーザー取得を省略する。"""
     return (
         not message.author.bot
         and not message.webhook_id
         and not message.is_system()
-        and sum(r.count for r in message.reactions) >= MIN_PEOPLE
+        and sum(r.count for r in message.reactions) >= threshold
     )
 
 
-async def summarize_reactions(message: discord.Message) -> ReactionSummary | None:
+async def summarize_reactions(message: discord.Message, threshold: int = DEFAULT_THRESHOLD) -> ReactionSummary | None:
     """本人とBotを除き、全種類を通して1人1票、表示順は絵文字ごとの実人数で決める。"""
-    if not candidate(message):
+    if not candidate(message, threshold):
         return None
     everyone: set[int] = set()
     ranking: list[tuple[int, str]] = []
@@ -89,7 +89,7 @@ async def summarize_reactions(message: discord.Message) -> ReactionSummary | Non
         if users:
             everyone.update(users)
             ranking.append((-len(users), str(reaction.emoji)))
-    if len(everyone) < MIN_PEOPLE:
+    if len(everyone) < threshold:
         return None
     ranking.sort()
     visible = tuple(label for _, label in ranking[:3])

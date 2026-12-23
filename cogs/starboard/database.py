@@ -43,6 +43,16 @@ class ReferenceRole(Base):
     role_id: Mapped[int] = mapped_column(BigInteger)
 
 
+class Threshold(Base):
+    """サーバーごとの殿堂入りに必要な人数。"""
+
+    __tablename__ = "starboard_thresholds"
+    __table_args__ = ({"schema": TALKDATA_SCHEMA},)
+
+    guild_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    people: Mapped[int] = mapped_column(BigInteger)
+
+
 class Entry(Base):
     """元投稿と殿堂入り投稿の対応。本文やリアクションした人は保存しない。"""
 
@@ -68,18 +78,24 @@ class BoardStore:
             await session.connection(execution_options={"schema_translate_map": {TALKDATA_SCHEMA: self.schema}})
             yield session
 
-    async def initialize(self, guild_id: int) -> tuple[dict[int, Route], set[int], int | None]:
+    async def initialize(self, guild_id: int) -> tuple[dict[int, Route], set[int], int | None, int | None]:
         """起動時にテーブルを準備し、有効・停止中の設定を読み込む。"""
         async with self.session() as session:
             connection = await session.connection()
             await connection.run_sync(
                 Base.metadata.create_all,
-                tables=[cast("Table", model.__table__) for model in (Route, Entry, Exclusion, ReferenceRole)],
+                tables=[cast("Table", model.__table__) for model in (Route, Entry, Exclusion, ReferenceRole, Threshold)],
             )
             routes = {route.source_id: route for route in await session.scalars(select(Route))}
             exclusions = set(await session.scalars(select(Exclusion.channel_id)))
             reference = await session.get(ReferenceRole, guild_id)
-            return routes, exclusions, reference.role_id if reference else None
+            threshold = await session.get(Threshold, guild_id)
+            return routes, exclusions, reference.role_id if reference else None, threshold.people if threshold else None
+
+    async def set_threshold(self, guild_id: int, people: int) -> None:
+        """掲載記録には触れず、必要人数だけを保存する。"""
+        async with self.session() as session:
+            await session.merge(Threshold(guild_id=guild_id, people=people))
 
     async def set_reference_role(self, guild_id: int, role_id: int | None) -> None:
         """掲載先や過去の掲載記録を変更せずに基準ロールを保存・解除する。"""

@@ -407,7 +407,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
             await action(cog, interaction, role, reset=True)
         with self.assertRaises(ArgumentError):
             await self.board.set_reference_role(Mock(guild=Mock(id=999)))
-        self.store.initialize.return_value = (self.board.routes, set(), role.id)
+        self.store.initialize.return_value = (self.board.routes, set(), role.id, None)
         self.board.role_id = None
         await cog.cog_load()
         self.assertEqual(self.board.role_id, role.id)
@@ -559,6 +559,52 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
             await preview.run(self.board, self.source, span)
         self.assertEqual(preview.resume, 100)
 
+    async def test_threshold_command_and_restore(self) -> None:
+        """必要人数の確認は読み取り専用で、設定を復元し、集計中の変更は拒否する。"""
+        cog = object.__new__(Starboard)
+        cog.board = self.board
+        cog.scan_lock = asyncio.Lock()
+        interaction = Mock(response=AsyncMock(), edit_original_response=AsyncMock())
+        action = AsyncMock(wraps=Starboard.threshold.callback)
+        await action(cog, interaction)
+        self.assertIn("5人以上", interaction.response.send_message.await_args.args[0])
+        self.store.set_threshold.assert_not_awaited()
+        with self.assertRaises(ArgumentError):
+            await self.board.set_threshold(0)
+        await action(cog, interaction, 4)
+        self.store.set_threshold.assert_awaited_once_with(1, 4)
+        self.assertEqual(self.board.threshold, 4)
+        async with cog.scan_lock:
+            with self.assertRaises(ArgumentError):
+                await action(cog, interaction, 6)
+        self.store.initialize.return_value = (self.board.routes, set(), None, 6)
+        await cog.cog_load()
+        self.assertEqual(self.board.threshold, 6)
+        self.store.record.assert_not_awaited()
+
+    async def test_threshold_applies_to_all_modes(self) -> None:
+        """新規掲載・差分・見本・再同期は全てサーバーの必要人数を使う。"""
+        self.msg.reactions = [reaction("👍", 2, 3), reaction("✨", 4, 5)]
+        self.source.history.return_value = MagicMock()
+        self.source.history.return_value.__aiter__.return_value = [self.msg]
+        await self.board.set_threshold(4)
+        for job in (Scan("preview"), Scan("compare")):
+            await job.run(self.board, self.source, (0, 200))
+            self.assertEqual(job.counts["候補"], 1)
+        await Scan("backfill").run(self.board, self.source, (0, 200))
+        self.target.send.assert_awaited_once()
+        self.assertEqual(await self.board.refresh(10, 100), "更新")
+        await self.board.set_threshold(5)
+        self.post.delete.assert_not_awaited()
+        self.store.published.return_value = [(10, 100)]
+        await Scan("sync").run(self.board, self.source, (0, 200))
+        self.post.delete.assert_awaited_once()
+        await self.board.set_threshold(1)
+        self.msg.reactions = [reaction("👍", 1, 0)]
+        self.assertEqual(await self.board.refresh(10, 100), "対象外")
+        self.msg.reactions = [reaction("👍", 2)]
+        self.assertEqual(await self.board.refresh(10, 100), "新規")
+
     async def test_compare_only_samples_additions(self) -> None:
         """掲載記録との差分を集計し、掲載も取り下げも行わない。"""
         other = message()
@@ -621,7 +667,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         active = 0
         peak = 0
 
-        async def check(msg: discord.Message) -> ReactionSummary:
+        async def check(msg: discord.Message, _threshold: int) -> ReactionSummary:
             nonlocal active, peak
             active += 1
             peak = max(peak, active)
@@ -685,7 +731,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         pending = asyncio.Event()
         stopped = asyncio.Event()
 
-        async def check(msg: discord.Message) -> ReactionSummary:
+        async def check(msg: discord.Message, _threshold: int) -> ReactionSummary:
             if msg.id == second.id:
                 pending.set()
                 try:
