@@ -15,13 +15,13 @@ import discord
 
 from core.exception import ArgumentError
 
-from .posts import candidate, role_can_read, top_reaction
+from .posts import candidate, role_can_read, summarize_reactions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
     from .board import Board
-    from .posts import Channel, TopReaction
+    from .posts import Channel, ReactionSummary
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
 DEFAULT_DAYS = 30
@@ -30,8 +30,8 @@ PREVIEW_LIMIT = 3
 REACTION_CONCURRENCY = 3
 HISTORY_BUFFER = 100
 HISTORY_CONCURRENCY = 4
-type Mode = Literal["preview", "backfill", "sync"]
-type ReactionResult = TopReaction | Literal["失敗"] | None
+type Mode = Literal["preview", "compare", "backfill", "sync"]
+type ReactionResult = ReactionSummary | Literal["失敗"] | None
 type Item = tuple[int, int, discord.Message | None]
 type Pending = tuple[Item, asyncio.Task[ReactionResult] | None]
 type SampleHandler = Callable[[discord.ui.LayoutView], Awaitable[None]]
@@ -42,7 +42,7 @@ async def inspect_reactions(message: discord.Message, slots: asyncio.Semaphore) 
     """候補の取得失敗を他の候補に波及させず、集計は投稿順に行う。"""
     async with slots:
         try:
-            return await top_reaction(message)
+            return await summarize_reactions(message)
         except discord.HTTPException:
             logger.warning("Starboard preview failed for message %s", message.id, exc_info=True)
             return "失敗"
@@ -83,6 +83,34 @@ class Scan:
     denied: int = 0
     started: float | None = None
     timed_out: bool = False
+    unmatched: set[int] = field(default_factory=set)
+
+    async def prepare_comparison(self, board: Board, source_id: int | None, span: tuple[int, int]) -> None:
+        """同じ掲載先・期間の記録を保持し、除外や権限変更で読めない場所も照合対象に残す。"""
+        route = board.route_for(source_id if source_id is not None else board.guild_id)
+        if route is None:
+            error = "比較する掲載先が設定されていません。"
+            raise ArgumentError(error)
+        records = await board.store.published(source_id, *span)
+        self.unmatched = {
+            mid for sid, mid in records if (current := board.route_for(sid)) and current.target_id == route.target_id
+        }
+
+    def final_summary(self) -> str:
+        """進捗表示には確定前の差分を含めない。"""
+        summary = self.summary()
+        if self.mode == "compare":
+            summary += "\n" + self.comparison_summary()
+        return summary
+
+    def comparison_summary(self) -> str:
+        """途中終了時に未処理分を差分と誤認させない。"""
+        if self.timed_out or self.resume or self.history_failed or self.skipped or self.counts["失敗"]:
+            return "比較未完了。取得失敗や中断があるため、差分は確定していません。"
+        return (
+            f"引き続き対象 {self.counts['継続']}件 / 新規候補 {self.counts['新規候補']}件 / "
+            f"既掲載で候補にないもの {len(self.unmatched)}件 (除外・閲覧不可を含む)"
+        )
 
     async def sync_items(self, board: Board, sources: list[Channel], span: tuple[int, int]) -> AsyncIterator[Item]:
         """再同期では削除された元投稿も含めて掲載記録から取り出す。"""
@@ -135,7 +163,7 @@ class Scan:
                 async for item in items:
                     message = item[2]
                     check = None
-                    if self.mode == "preview" and message and candidate(message):
+                    if self.mode in ("preview", "compare") and message and candidate(message):
                         check = reads.create_task(inspect_reactions(message, slots))
                     await queue.put((item, check))
         finally:
@@ -149,6 +177,12 @@ class Scan:
             self.counts["失敗"] += 1
         elif top:
             self.counts["候補"] += 1
+            if self.mode == "compare":
+                if message.id in self.unmatched:
+                    self.unmatched.remove(message.id)
+                    self.counts["継続"] += 1
+                    return
+                self.counts["新規候補"] += 1
             if len(self.samples) < PREVIEW_LIMIT:
                 view = await board.render(message, top)
                 self.samples.append(view)
@@ -233,8 +267,9 @@ class Scan:
         text += "".join(f" / {label} {count}か所" for label, count in reasons if count)
         if self.source_count == 0:
             return f"{text}\n{self.empty_reason()}"
-        if self.mode == "preview":
-            text += f" / 候補 {self.counts['候補']}件 (先頭{PREVIEW_LIMIT}件まで表示、掲載なし)"
+        if self.mode in ("preview", "compare"):
+            scope = "新規候補の" if self.mode == "compare" else ""
+            text += f" / 候補 {self.counts['候補']}件 ({scope}先頭{PREVIEW_LIMIT}件まで表示、掲載なし)"
         else:
             text += "".join(f" / {key} {self.counts[key]}件" for key in ("新規", "更新", "取り下げ", "対象外", "停止中"))
         if self.counts["失敗"]:
