@@ -14,7 +14,7 @@ from core.tools.replies import REPLY_PREVIEW_LENGTH, reply_preview
 MIN_PEOPLE = 5
 MAX_TEXT = 1200
 MAX_FORMATTED_TEXT = 3000
-QUOTE_PREVIEW_LENGTH = 40
+QUOTE_PREVIEW_LENGTH = 35
 MAX_QUOTE = 400
 type Channel = discord.TextChannel | discord.Thread
 

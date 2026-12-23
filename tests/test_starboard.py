@@ -122,13 +122,13 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
         msg.reference.resolved = None
         self.assertEqual(card_text(render_post(msg, top))[0], msg.clean_content)
 
-    def test_reply_preview_uses_forty_characters(self) -> None:
-        """40文字までは全文を表示し、末尾の絵文字やドメインは途中で切らない。"""
+    def test_reply_preview_uses_35_characters(self) -> None:
+        """35文字までは全文を表示し、末尾の絵文字やドメインは途中で切らない。"""
         msg = message()
         reply = message()
         msg.reference = Mock(channel_id=10, resolved=reply)
         url = reply.jump_url
-        prefix = "あ" * 39
+        prefix = "あ" * 34
         for text, quote in (
             (prefix + "い", f"[{prefix}い]({url})"),
             (prefix + "いう", f"[{prefix}い…]({url})"),
