@@ -5,6 +5,11 @@ on:
 
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - 'tests/**'
+      - 'README.md'
+      - 'AGENTS.md'
 
 env:
   GCP_ZONE: asia-northeast1-a
@@ -63,6 +68,9 @@ jobs:
         with:
           context: .
           push: true
+          no-cache: ${{ github.event_name == 'workflow_dispatch' }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          cache-to: type=inline
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
@@ -100,11 +108,13 @@ jobs:
           ENABLED_COGS: ${{ secrets.ENABLED_COGS }}
           LOG_LEVEL: ${{ secrets.LOG_LEVEL }}
         run: |
-          container_env_file="$(mktemp "${RUNNER_TEMP}/papyrus-container-env.XXXXXX")"
-          ghcr_token_file="$(mktemp "${RUNNER_TEMP}/papyrus-ghcr-token.XXXXXX")"
-          trap 'rm -f "$container_env_file" "$ghcr_token_file"' EXIT
-          chmod 600 "$container_env_file" "$ghcr_token_file"
-          printf '%s' "$GHCR_TOKEN" > "$ghcr_token_file"
+          set -euo pipefail
+          umask 077
+          bundle="$(mktemp -d "$RUNNER_TEMP/papyrus.XXXXXX")"
+          trap 'rm -rf -- "$bundle"' EXIT
+          printf '%s' "$GHCR_TOKEN" > "$bundle/token"
+          printf '%s' "$GHCR_USERNAME" > "$bundle/username"
+          printf '%s' "$IMAGE_URI" > "$bundle/image"
           printf '%s=%s\n' \
             DISCORD_BOT_TOKEN "$DISCORD_BOT_TOKEN" \
             OPENAI_API_KEY "$OPENAI_API_KEY" \
@@ -132,38 +142,12 @@ jobs:
             POLL_BALLOT_SECRET "$POLL_BALLOT_SECRET" \
             BOT_ENVIRONMENT "$BOT_ENVIRONMENT" \
             ENABLED_COGS "$ENABLED_COGS" \
-            LOG_LEVEL "$LOG_LEVEL" > "$container_env_file"
-          gcloud compute scp "$container_env_file" papyrus:/tmp/papyrus.env.next \
-            --zone="${{ env.GCP_ZONE }}" \
-            --ssh-key-expire-after=10m \
-            --quiet
-          gcloud compute scp "$ghcr_token_file" papyrus:/tmp/ghcr.token \
-            --zone="${{ env.GCP_ZONE }}" \
-            --ssh-key-expire-after=10m \
-            --quiet
-          gcloud compute ssh papyrus \
-            --zone="${{ env.GCP_ZONE }}" \
-            --ssh-key-expire-after=10m \
-            --quiet \
-            --command="
-              set -euo pipefail
-              cleanup() {
-                rm -f /tmp/papyrus.env.next /tmp/ghcr.token
-                docker logout '${{ env.REGISTRY }}' >/dev/null 2>&1 || true
-              }
-              trap cleanup EXIT
-              install -m 600 /tmp/papyrus.env.next \"\$HOME/.papyrus.env\"
-              rm -f /tmp/papyrus.env.next
-              docker login '${{ env.REGISTRY }}' -u '$GHCR_USERNAME' --password-stdin < /tmp/ghcr.token
-              rm -f /tmp/ghcr.token
-              docker pull '$IMAGE_URI'
-              docker logout '${{ env.REGISTRY }}'
-              docker rm -f papyrus || true
-              docker run -d \\
-                --name papyrus \\
-                --restart=always \\
-                --network=host \\
-                --env-file=\"\$HOME/.papyrus.env\" \\
-                '$IMAGE_URI'
-              docker image prune -f
-            "
+            LOG_LEVEL "$LOG_LEVEL" > "$bundle/papyrus.env"
+
+          tar -C "$bundle" -cf - token username image papyrus.env | \
+            gcloud compute ssh papyrus \
+              --zone="$GCP_ZONE" \
+              --ssh-key-expire-after=10m \
+              --ssh-flag=-T \
+              --quiet \
+              --command="$(cat .github/scripts/deploy.sh)"
