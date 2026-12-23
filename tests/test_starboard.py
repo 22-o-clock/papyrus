@@ -12,7 +12,7 @@ import discord
 from cogs.starboard.board import Board
 from cogs.starboard.database import BoardStore, Route
 from cogs.starboard.history import JST, REACTION_CONCURRENCY, Scan, bounds
-from cogs.starboard.posts import TopReaction, can_share, candidate, render_post, top_reaction
+from cogs.starboard.posts import ReactionSummary, can_share, candidate, render_post, summarize_reactions
 from cogs.starboard.sources import server_sources
 from cogs.starboard.starboard import Starboard
 from core.exception import ArgumentError
@@ -53,31 +53,47 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
     async def test_distinct_people_across_reaction_types(self) -> None:
         """通常・スーパーは同一絵文字内で重複を除き、本人とBotも除外する。"""
         msg = message()
-        self.assertEqual(await top_reaction(msg), TopReaction("😂", 5))
+        self.assertEqual(await summarize_reactions(msg), ReactionSummary(("😂", "🍎"), 5))
         msg.author.bot = True
-        self.assertIsNone(await top_reaction(msg))
+        self.assertIsNone(await summarize_reactions(msg))
         msg.author.bot = False
         msg.reactions = [reaction("😂", 0, 1, 2, 3, 4, 5, burst=(2, 3))]
-        self.assertIsNone(await top_reaction(msg))
+        self.assertIsNone(await summarize_reactions(msg))
 
-    async def test_different_emoji_never_add_up(self) -> None:
-        """異なる絵文字の反応が合計5件を超えても単独で届かなければ未掲載。"""
+    async def test_distinct_people_across_emoji(self) -> None:
+        """異なる絵文字にまたがって5人に達したら掲載し、同一人物の重複は除く。"""
         msg = message()
         msg.reactions = [reaction("😂", 2, 3, 4, 5), reaction("🍎", 6, 7)]
-        self.assertFalse(candidate(msg))
-        self.assertIsNone(await top_reaction(msg))
+        self.assertTrue(candidate(msg))
+        self.assertEqual(await summarize_reactions(msg), ReactionSummary(("😂", "🍎"), 6))
+        msg.reactions[1] = reaction("🍎", 2, 3, burst=(6, 0, 1))
+        self.assertEqual(await summarize_reactions(msg), ReactionSummary(("😂", "🍎"), 5))
+        msg.reactions[1] = reaction("🍎", 2, 3, burst=(4, 0, 1))
+        self.assertIsNone(await summarize_reactions(msg))
 
     async def test_winner_uses_eligible_people_and_stable_ties(self) -> None:
         """総数が少なくても有効人数の多い絵文字を優先し、同点なら順序に依存しない。"""
         msg = message()
         custom = discord.PartialEmoji(name="apple", id=123456789, animated=True)
         msg.reactions.append(reaction(custom, 2, 3, 4, 5, 6, 7))
-        self.assertEqual(await top_reaction(msg), TopReaction("<a:apple:123456789>", 6))
+        self.assertEqual(await summarize_reactions(msg), ReactionSummary((str(custom), "😂", "🍎"), 6))
         msg.reactions.append(reaction("💡", 2, 3, 4, 5, 6, 7))
-        winner = await top_reaction(msg)
-        self.assertIn(winner, [TopReaction(str(custom), 6), TopReaction("💡", 6)])
+        winner = await summarize_reactions(msg)
+        self.assertEqual(winner, ReactionSummary((str(custom), "💡", "😂"), 6))
+        if winner is None:
+            self.fail("反応した6人が集計されていません")
+        self.assertIn(f"{custom}💡😂 **6人**", card_text(render_post(msg, winner))[2])
         msg.reactions.reverse()
-        self.assertEqual(await top_reaction(msg), winner)
+        self.assertEqual(await summarize_reactions(msg), winner)
+
+    async def test_hidden_emoji_counts_toward_threshold(self) -> None:
+        """4種類目の1人で掲載基準に届き、カードには上位3種類と実人数だけを表示する。"""
+        msg = message()
+        msg.reactions = [reaction("🍎", 2, 3, 4), reaction("🍊", 3, 4), reaction("🍓", 4, 5), reaction("🍋", 6)]
+        summary = await summarize_reactions(msg)
+        if summary is None:
+            self.fail("4種類目にだけ反応した人が集計されていません")
+        self.assertTrue(card_text(render_post(msg, summary))[2].startswith("🍎🍊🍓 **5人**"))
 
     def test_card_keeps_links_image_and_time(self) -> None:
         """添付のスポイラーを公開せず、投稿者と返信元と投稿時刻を保持する。"""
@@ -91,7 +107,7 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
         reply.clean_content = "晴れましたか？"
         reply.jump_url = "https://discord.com/channels/1/10/99"
         msg.reference = Mock(channel_id=10, resolved=reply)
-        top = TopReaction("😂", 5)
+        top = ReactionSummary(("😂",), 5)
         view = render_post(msg, top)
         body, byline, details = card_text(view)
         self.assertEqual(body, f"> [晴れましたか？]({reply.jump_url})\n**朝の海です**")
@@ -111,7 +127,7 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
         msg.clean_content = "https://example.com/story"
         reply = message()
         msg.reference = Mock(channel_id=10, resolved=reply)
-        top = TopReaction("😂", 5)
+        top = ReactionSummary(("😂",), 5)
         reply.clean_content = "記事🍎https://www.example.com/story"
         self.assertEqual(
             card_text(render_post(msg, top))[0],
@@ -138,7 +154,7 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(text=text):
                 reply.clean_content = text
-                body = card_text(render_post(msg, TopReaction("👏", 6)))[0]
+                body = card_text(render_post(msg, ReactionSummary(("👏",), 6)))[0]
                 self.assertEqual(body, f"> {quote}\n**朝の海です**")
 
     def test_original_timestamp_after_edit(self) -> None:
@@ -146,7 +162,7 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
         msg = message()
         msg.created_at = datetime.datetime(2025, 12, 31, 15, 8, tzinfo=datetime.UTC)
         msg.edited_at = datetime.datetime(2026, 1, 2, 21, 9, tzinfo=datetime.UTC)
-        view = render_post(msg, TopReaction("👏", 6))
+        view = render_post(msg, ReactionSummary(("👏",), 6))
         self.assertEqual(card_text(view)[1], f"-# テスト  {discord.utils.format_dt(msg.created_at, style='f')}")
 
     def test_date_range(self) -> None:
@@ -201,10 +217,10 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         self.board.routes[10] = Route(source_id=10, target_id=11, enabled=True)
 
     async def test_refresh_deduplication_and_withdrawal(self) -> None:
-        """最多の絵文字が変わっても1件だけ更新し、全種類が4人以下になったら取り下げる。"""
+        """最多の絵文字が変わっても1件だけ更新し、実人数が4人以下になったら取り下げる。"""
         await asyncio.gather(self.board.refresh(10, 100), self.board.refresh(10, 100))
         self.target.send.assert_awaited_once()
-        self.assertIn("😂 **5人**", card_text(self.target.send.await_args.kwargs["view"])[2])
+        self.assertIn("😂🍎 **5人**", card_text(self.target.send.await_args.kwargs["view"])[2])
         self.assertEqual(self.target.send.await_args.kwargs["file"].filename, "divider.png")
         self.assertFalse(self.target.send.await_args.kwargs["allowed_mentions"].everyone)
         self.msg.clean_content = "編集後"
@@ -215,11 +231,11 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(edit["embed"])
         self.assertEqual([f.filename for f in edit["attachments"]], ["divider.png"])
         self.assertEqual(card_text(edit["view"])[0], "**編集後**")
-        self.assertIn("👏 **6人**", card_text(edit["view"])[2])
+        self.assertIn("👏😂🍎 **6人**", card_text(edit["view"])[2])
         self.msg.reactions.pop()
         await self.board.refresh(10, 100)
-        self.assertIn("😂 **5人**", card_text(self.post.edit.await_args.kwargs["view"])[2])
-        self.msg.reactions = [reaction("😂", 2, 3, 4, 5), reaction("👏", 3, 4, 5, 6)]
+        self.assertIn("😂🍎 **5人**", card_text(self.post.edit.await_args.kwargs["view"])[2])
+        self.msg.reactions = [reaction("😂", 2, 3, 4, 5), reaction("👏", 3, 4, 5)]
         await self.board.refresh(10, 100)
         self.post.delete.assert_awaited_once()
         await self.board.refresh(10, 100)
@@ -240,19 +256,24 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(job.run(self.board, self.source, (0, 200)), self.board.refresh(10, 100))
             self.bot.fetch_application_emojis.return_value = [saved]
             restarted = Board(self.bot, self.store, self.board.runtime, self.board.guild_id)
-            restored = await restarted.render(self.msg, TopReaction(str(emoji), 5))
+            restored = await restarted.render(self.msg, ReactionSummary((str(emoji),), 5))
             read.assert_awaited_once()
         self.bot.create_application_emoji.assert_awaited_once_with(name=name, image=b"image")
         for view in (job.samples[0], self.target.send.await_args.kwargs["view"], restored):
             self.assertTrue(card_text(view)[2].startswith(f"{saved} **5人**"))
 
-    async def test_only_rendered_external_winners_are_saved(self) -> None:
-        """標準・サーバー内・次点・4件目以降の見本にはアプリの枠を使わない。"""
+    async def test_only_visible_external_emoji_are_saved(self) -> None:
+        """標準・サーバー内・4種類目・4件目以降の見本にはアプリの枠を使わない。"""
         custom = discord.PartialEmoji(name="apple", id=123456789012345678)
         local = MagicMock(spec=discord.Emoji)
         local.__str__.return_value = "<:orange:123456789012345679>"
         messages = [message() for _ in range(4)]
-        messages[0].reactions = [reaction(local, 2, 3, 4, 5, 6), reaction(custom, 1, 2, 3, 4, 5)]
+        messages[0].reactions = [
+            reaction(local, 2, 3, 4, 5, 6),
+            reaction("👍", 2, 3),
+            reaction("🍎", 3, 4),
+            reaction(custom, 1, 2),
+        ]
         messages[-1].reactions = [reaction(custom, 2, 3, 4, 5, 6)]
         self.source.history.return_value = MagicMock()
         self.source.history.return_value.__aiter__.return_value = messages
@@ -336,7 +357,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         """カードの準備中にロールが削除された場合も送信しない。"""
         await self.board.set_reference_role(self.make_reference_role())
 
-        async def remove_role(message: discord.Message, top: TopReaction) -> discord.ui.LayoutView:
+        async def remove_role(message: discord.Message, top: ReactionSummary) -> discord.ui.LayoutView:
             self.source.guild.get_role.side_effect = lambda _: None
             return render_post(message, top)
 
@@ -360,7 +381,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
             self.source.permissions_for.side_effect = lambda who, rights=role_rights: (
                 rights if who is role else Mock(view_channel=True, read_message_history=who in (guild.me, interaction.user))
             )
-            for job in (Scan("preview"), Scan("backfill"), Scan("sync")):
+            for job in (Scan("preview"), Scan("compare"), Scan("backfill"), Scan("sync")):
                 sources = await server_sources(self.board, interaction, job, (0, 200))
                 self.assertEqual(sources, [self.source] if granted else [])
                 if not granted:
@@ -499,7 +520,14 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
 
     def test_optional_source_for_server_commands(self) -> None:
         """全体操作は引数なしで実行でき、除外設定には対象の指定が必要。"""
-        for command in (Starboard.configure, Starboard.pause, Starboard.preview, Starboard.backfill, Starboard.sync):
+        for command in (
+            Starboard.configure,
+            Starboard.pause,
+            Starboard.preview,
+            Starboard.compare,
+            Starboard.backfill,
+            Starboard.sync,
+        ):
             self.assertFalse(any(p.required for p in command.parameters))
         for command in (Starboard.exclude, Starboard.include):
             self.assertTrue(command.parameters[0].required)
@@ -508,7 +536,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         """プレビューは書き込みなしで確認でき、再実行しても重複しない。"""
         other = message()
         other.id = 101
-        other.reactions = [reaction("😂", 2, 3, 4, 5, burst=(2,)), reaction("👏", 6, 7)]
+        other.reactions = [reaction("😂", 2, 3, 4, 5, burst=(2,)), reaction("👏", 2, 3)]
         self.source.fetch_message.side_effect = {100: self.msg, 101: other}.__getitem__
         self.source.history.return_value = MagicMock()
         self.source.history.return_value.__aiter__.return_value = [self.msg, other]
@@ -517,7 +545,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         await preview.run(self.board, self.source, span)
         self.assertEqual(preview.counts["候補"], 1)
         self.assertEqual(card_text(preview.samples[0])[0], f"**{self.msg.clean_content}**")
-        self.assertIn("😂 **5人**", card_text(preview.samples[0])[2])
+        self.assertIn("😂🍎 **5人**", card_text(preview.samples[0])[2])
         self.target.send.assert_not_awaited()
         self.store.record.assert_not_awaited()
         for _ in range(2):
@@ -530,6 +558,28 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         with patch("cogs.starboard.history.monotonic", side_effect=[0, 800]):
             await preview.run(self.board, self.source, span)
         self.assertEqual(preview.resume, 100)
+
+    async def test_compare_only_samples_additions(self) -> None:
+        """掲載記録との差分を集計し、掲載も取り下げも行わない。"""
+        other = message()
+        other.id = 101
+        other.clean_content = "新規候補"
+        other.reactions = [reaction("👍", 2, 3, 4), reaction("✨", 4, 5, 6)]
+        self.source.history.return_value = MagicMock()
+        self.source.history.return_value.__aiter__.return_value = [self.msg, other]
+        self.store.published.return_value = [(10, 100), (10, 102), (12, 103)]
+        job = Scan("compare")
+        await job.prepare_comparison(self.board, 10, (0, 200))
+        await job.run(self.board, self.source, (0, 200))
+        self.assertEqual(job.unmatched, {102})
+        self.assertEqual(job.counts["継続"], 1)
+        self.assertEqual(job.counts["新規候補"], 1)
+        self.assertIn("既掲載で候補にないもの 1件", job.final_summary())
+        self.assertEqual([card_text(v)[0] for v in job.samples], ["**新規候補**"])
+        self.target.send.assert_not_awaited()
+        self.store.record.assert_not_awaited()
+        job.timed_out = True
+        self.assertIn("未完了", job.final_summary())
 
     async def test_private_preview_matches_live_posts(self) -> None:
         """各候補を本人限定で1件ずつ表示し、掲載時と同じカード内で本文の下に反応を置く。"""
@@ -571,7 +621,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         active = 0
         peak = 0
 
-        async def check(msg: discord.Message) -> TopReaction:
+        async def check(msg: discord.Message) -> ReactionSummary:
             nonlocal active, peak
             active += 1
             peak = max(peak, active)
@@ -581,10 +631,10 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
             if msg.id == messages[0].id:
                 await asyncio.sleep(0)
             active -= 1
-            return TopReaction("😂", 5)
+            return ReactionSummary(("😂",), 5)
 
         job = Scan("preview")
-        with patch("cogs.starboard.history.top_reaction", check):
+        with patch("cogs.starboard.history.summarize_reactions", check):
             async with asyncio.timeout(2), asyncio.TaskGroup() as group:
                 group.create_task(job.run(self.board, self.source, (0, 200)))
                 await started.wait()
@@ -635,7 +685,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         pending = asyncio.Event()
         stopped = asyncio.Event()
 
-        async def check(msg: discord.Message) -> TopReaction:
+        async def check(msg: discord.Message) -> ReactionSummary:
             if msg.id == second.id:
                 pending.set()
                 try:
@@ -643,10 +693,10 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
                 finally:
                     stopped.set()
             await pending.wait()
-            return TopReaction("😂", 5)
+            return ReactionSummary(("😂",), 5)
 
         job = Scan("preview")
-        with patch("cogs.starboard.history.top_reaction", check), patch("cogs.starboard.history.SCAN_SECONDS", 0):
+        with patch("cogs.starboard.history.summarize_reactions", check), patch("cogs.starboard.history.SCAN_SECONDS", 0):
             async with asyncio.timeout(2):
                 await job.run(self.board, self.source, (0, 200))
         self.assertTrue(stopped.is_set())

@@ -15,7 +15,7 @@ import discord
 from core.exception import ArgumentError
 
 from .database import Route
-from .posts import can_share, divider_file, render_post, top_reaction
+from .posts import can_share, divider_file, render_post, summarize_reactions
 
 if TYPE_CHECKING:
     from discord.ext import commands
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from core.runtime_environment import RuntimeEnvironment
 
     from .database import BoardStore
-    from .posts import Channel, TopReaction
+    from .posts import Channel, ReactionSummary
 
 logger = getLogger(__name__)
 APPLICATION_EMOJI_LIMIT = 2000
@@ -62,21 +62,21 @@ class Board:
             self.app_emojis[name] = created
             return str(created)
 
-    async def render(self, message: discord.Message, top: TopReaction) -> discord.ui.LayoutView:
-        """掲載・見本で実際に表示する最多リアクションだけを解決する。"""
+    async def render(self, message: discord.Message, top: ReactionSummary) -> discord.ui.LayoutView:
+        """掲載・見本に表示する上位の外部絵文字だけを解決する。"""
+        labels = list(top.emojis)
         for reaction in message.reactions:
             emoji = reaction.emoji
             # 参加サーバーの絵文字は Emoji、それ以外のカスタム絵文字は PartialEmoji で届く。
-            if not isinstance(emoji, discord.PartialEmoji) or not emoji.id or str(emoji) != top.emoji:
+            if not isinstance(emoji, discord.PartialEmoji) or not emoji.id or str(emoji) not in top.emojis:
                 continue
             try:
                 label = await self.application_emoji(emoji)
             except (discord.HTTPException, aiohttp.ClientError, OSError, ValueError):
                 logger.warning("Could not prepare starboard emoji %s", emoji.id, exc_info=True)
                 label = f":{emoji.name}:"
-            top = replace(top, emoji=label)
-            break
-        return render_post(message, top)
+            labels[top.emojis.index(str(emoji))] = label
+        return render_post(message, replace(top, emojis=tuple(labels)))
 
     def allowed(self, channel: Channel | discord.ForumChannel) -> bool:
         """開発環境ではテストチャンネルとその配下だけで掲載する。"""
@@ -194,7 +194,7 @@ class Board:
             message = await source.fetch_message(message_id)
         except discord.NotFound:
             message = None
-        if message and (top := await top_reaction(message)):
+        if message and (top := await summarize_reactions(message)):
             validate_pair(source, target, role_id=self.role_id)
             view = await self.render(message, top)
             # 外部絵文字の登録待ちに権限や基準ロールが変更される場合がある。

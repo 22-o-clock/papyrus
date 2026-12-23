@@ -117,7 +117,7 @@ class Starboard(commands.Cog):
         await self.board.configure(source, target, enabled=True)
         await interaction.edit_original_response(
             content=f"{source.mention if source else 'サーバー全体の対象チャンネル'} で本人とBotを除く{MIN_PEOPLE}人以上が"
-            "同じ絵文字で反応した投稿をここに掲載します。"
+            "絵文字の種類を問わず反応した投稿をここに掲載します。"
             "過去分は /starboard preview で確認し、backfill で掲載できます。",
         )
 
@@ -208,6 +208,8 @@ class Starboard(commands.Cog):
             try:
                 try:
                     async with asyncio.timeout(SCAN_SECONDS):
+                        if job.mode == "compare":
+                            await job.prepare_comparison(self.board, source.id if source else None, span)
                         sources = source or await server_sources(self.board, interaction, job, span)
                 except TimeoutError:
                     job.timed_out = True
@@ -217,7 +219,7 @@ class Starboard(commands.Cog):
                 reporter.cancel()
                 await asyncio.gather(reporter, return_exceptions=True)
             logger.info("Starboard %s checked %d messages in %.1fs", job.mode, job.checked, monotonic() - started)
-            await interaction.edit_original_response(content=f"{label}　{job.summary()}", allowed_mentions=mentions)
+            await interaction.edit_original_response(content=f"{label}　{job.final_summary()}", allowed_mentions=mentions)
 
     @starboard.command(name="preview", description="過去の殿堂入り候補を自分だけに表示します。掲載は行いません。")
     @app_commands.describe(**PERIOD)
@@ -231,6 +233,19 @@ class Starboard(commands.Cog):
     ) -> None:
         """掲載前に候補と件数を確認する。"""
         await self.scan(interaction, source, Scan("preview"), bounds(start, end, after_id))
+
+    @starboard.command(name="compare", description="掲載先で既掲載分と候補を比較し、新規候補の見本を自分だけに表示します。")
+    @app_commands.describe(**PERIOD)
+    async def compare(
+        self,
+        interaction: Interaction,
+        source: TextChannel | Thread | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        after_id: str | None = None,
+    ) -> None:
+        """同じ掲載先の記録と現在の条件を照合し、投稿は変更しない。"""
+        await self.scan(interaction, source, Scan("compare"), bounds(start, end, after_id))
 
     @starboard.command(name="backfill", description="過去の殿堂入り候補を古い順にここに掲載します。")
     @app_commands.describe(**PERIOD)
@@ -260,13 +275,13 @@ class Starboard(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
-        """絵文字ごとの人数を集計し、最多の絵文字を更新する。"""
+        """反応した実人数と上位の絵文字を更新する。"""
         if self.board.accepts_event(payload.guild_id, payload.channel_id):
             await self.board.refresh(payload.channel_id, payload.message_id)
 
     @commands.Cog.listener()
     async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent) -> None:
-        """取り消し後の最多の絵文字に切り替え、基準未満なら取り下げる。"""
+        """取り消し後の人数を再集計し、基準未満なら取り下げる。"""
         if self.board.accepts_event(payload.guild_id, payload.channel_id):
             await self.board.refresh(payload.channel_id, payload.message_id)
 

@@ -20,10 +20,10 @@ type Channel = discord.TextChannel | discord.Thread
 
 
 @dataclass(frozen=True, slots=True)
-class TopReaction:
-    """殿堂入りの基準を満たした絵文字と、その絵文字で反応した人数。"""
+class ReactionSummary:
+    """表示する上位3種類までの絵文字と全体の実人数。"""
 
-    emoji: str
+    emojis: tuple[str, ...]
     people: int
 
 
@@ -65,19 +65,17 @@ def candidate(message: discord.Message) -> bool:
         not message.author.bot
         and not message.webhook_id
         and not message.is_system()
-        and any(r.count >= MIN_PEOPLE for r in message.reactions)
+        and sum(r.count for r in message.reactions) >= MIN_PEOPLE
     )
 
 
-async def top_reaction(message: discord.Message) -> TopReaction | None:
-    """同じ絵文字の通常・スーパーを1人1票にまとめ、本人とBotを除いた最多を返す。"""
+async def summarize_reactions(message: discord.Message) -> ReactionSummary | None:
+    """本人とBotを除き、全種類を通して1人1票、表示順は絵文字ごとの実人数で決める。"""
     if not candidate(message):
         return None
-    best = None
-    # 表示件数は有効人数の上限。同数なら絵文字順で安定させる。
-    for reaction in sorted(message.reactions, key=lambda r: (-r.count, str(r.emoji))):
-        if reaction.count < MIN_PEOPLE or (best and reaction.count < best.people):
-            break
+    everyone: set[int] = set()
+    ranking: list[tuple[int, str]] = []
+    for reaction in message.reactions:
         users: set[int] = set()
         kinds = (
             (discord.ReactionType.normal, reaction.count - reaction.burst_count),
@@ -88,11 +86,14 @@ async def top_reaction(message: discord.Message) -> TopReaction | None:
                 async for user in reaction.users(type=kind, limit=count):
                     if not user.bot and user.id != message.author.id:
                         users.add(user.id)
-        people = len(users)
-        emoji = str(reaction.emoji)
-        if people >= MIN_PEOPLE and (best is None or (-people, emoji) < (-best.people, best.emoji)):
-            best = TopReaction(emoji, people)
-    return best
+        if users:
+            everyone.update(users)
+            ranking.append((-len(users), str(reaction.emoji)))
+    if len(everyone) < MIN_PEOPLE:
+        return None
+    ranking.sort()
+    visible = tuple(label for _, label in ranking[:3])
+    return ReactionSummary(visible, len(everyone))
 
 
 class SmallAvatar(ui.Thumbnail):
@@ -154,7 +155,7 @@ def _body(message: discord.Message) -> str:
     return emphasized if discord_length(emphasized) <= MAX_FORMATTED_TEXT else text
 
 
-def render_post(message: discord.Message, top: TopReaction) -> ui.LayoutView:
+def render_post(message: discord.Message, top: ReactionSummary) -> ui.LayoutView:
     """本文と画像を上に、投稿者・元の投稿日時・リアクションとリンクを罫線の下に配置する。"""
     card = ui.Container(ui.TextDisplay(_quote(message) + _body(message)), accent_colour=0xEDB447)
     if image := first_image(message):
@@ -163,7 +164,8 @@ def render_post(message: discord.Message, top: TopReaction) -> ui.LayoutView:
     author = message.author
     name = discord.utils.escape_markdown(author.display_name)
     date = discord.utils.format_dt(message.created_at, style="f")
-    details = f"{top.emoji} **{top.people}人**　{message.channel.mention}　[元の投稿を見る]({message.jump_url})"
+    labels = "".join(top.emojis)
+    details = f"{labels} **{top.people}人**　{message.channel.mention}　[元の投稿を見る]({message.jump_url})"
     if message.attachments:
         details += f"　添付 {len(message.attachments)}件"
     card.add_item(
