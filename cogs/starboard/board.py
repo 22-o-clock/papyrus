@@ -39,6 +39,7 @@ class Board:
         self.guild_id = guild_id
         self.routes: dict[int, Route] = {}
         self.exclusions: set[int] = set()
+        self.role_id: int | None = None
         self.settings_lock = asyncio.Lock()
         self.locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.emoji_lock = asyncio.Lock()
@@ -85,6 +86,16 @@ class Board:
     def route_for(self, source_id: int) -> Route | None:
         """個別の掲載先があれば優先し、新設された場所にも全体設定を適用する。"""
         return self.routes.get(source_id) or self.routes.get(self.guild_id)
+
+    async def set_reference_role(self, role: discord.Role | None) -> None:
+        """サーバー全体の基準ロールを保存し、次の掲載判定から反映する。"""
+        if role is not None and role.guild.id != self.guild_id:
+            error = "このサーバーのロールを指定してください。"
+            raise ArgumentError(error)
+        role_id = role.id if role else None
+        async with self.settings_lock:
+            await self.store.set_reference_role(self.guild_id, role_id)
+            self.role_id = role_id
 
     def excluded(self, channel: Channel | discord.ForumChannel) -> bool:
         """掲載先自身と、除外した親チャンネル配下のスレッドも対象外にする。"""
@@ -141,7 +152,7 @@ class Board:
                 raise ArgumentError(error)
             if enabled:
                 if source:
-                    validate_pair(source, target)
+                    validate_pair(source, target, role_id=self.role_id)
                 else:
                     validate_target(target)
             route = Route(source_id=key, target_id=target.id, enabled=enabled)
@@ -177,15 +188,19 @@ class Board:
             return "対象外"
         if isinstance(source, discord.Thread) and (source.is_private() or source.parent is None):
             return "対象外"
-        if source_id not in self.routes and not can_share(source, target):
+        if (source_id not in self.routes or self.role_id is not None) and not can_share(source, target, role_id=self.role_id):
             return "対象外"
         try:
             message = await source.fetch_message(message_id)
         except discord.NotFound:
             message = None
         if message and (top := await top_reaction(message)):
-            validate_pair(source, target)
-            return await self.publish(target, message, top, previous)
+            validate_pair(source, target, role_id=self.role_id)
+            view = await self.render(message, top)
+            # 外部絵文字の登録待ちに権限や基準ロールが変更される場合がある。
+            if not can_share(source, target, role_id=self.role_id):
+                return "対象外"
+            return await self.publish(target, message, view, previous)
         return await self.withdraw(target, source_id, message_id, previous)
 
     async def withdraw(self, target: Channel, source_id: int, message_id: int, previous: int | None) -> str:
@@ -197,9 +212,10 @@ class Board:
         await self.store.record(source_id, message_id, None)
         return "取り下げ"
 
-    async def publish(self, target: Channel, message: discord.Message, top: TopReaction, previous: int | None) -> str:
+    async def publish(
+        self, target: Channel, message: discord.Message, view: discord.ui.LayoutView, previous: int | None
+    ) -> str:
         """掲載先が削除された場合は新規作成し、それ以外は同じ投稿を更新する。"""
-        view = await self.render(message, top)
         route = self.route_for(message.channel.id)
         if not route or not route.enabled or self.excluded(message.channel):
             return "停止中"
@@ -225,10 +241,12 @@ class Board:
         return "新規"
 
 
-def validate_pair(source: Channel, target: Channel) -> None:
+def validate_pair(source: Channel, target: Channel, *, role_id: int | None = None) -> None:
     """設定時と送信直前に閲覧範囲とBotの権限を確認する。"""
-    if not can_share(source, target):
+    if not can_share(source, target, role_id=role_id):
         error = "掲載先は元の履歴を読める人だけが閲覧できる別のチャンネルか公開スレッドにしてください。"
+        if role_id is not None:
+            error = "基準ロールとBotの履歴閲覧権限、掲載先の公開範囲を確認してください。"
         raise ArgumentError(error)
     validate_target(target)
 

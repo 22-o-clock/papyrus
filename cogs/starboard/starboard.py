@@ -18,7 +18,7 @@ from core.runtime_environment import get_runtime_environment
 from .board import Board, validate_pair, validate_target
 from .database import BoardStore
 from .history import DEFAULT_DAYS, SCAN_SECONDS, Scan, bounds
-from .posts import MIN_PEOPLE, divider_file
+from .posts import MIN_PEOPLE, divider_file, role_can_read
 from .sources import accessible, server_sources
 
 if TYPE_CHECKING:
@@ -49,7 +49,7 @@ class Starboard(commands.Cog):
 
     async def cog_load(self) -> None:
         """監視元と掲載先を復元する。"""
-        self.board.routes, self.board.exclusions = await self.board.store.initialize()
+        self.board.routes, self.board.exclusions, self.board.role_id = await self.board.store.initialize(self.board.guild_id)
         logger.info("Loaded %d starboard routes", len(self.board.routes))
 
     async def interaction_check(self, interaction: Interaction) -> bool:
@@ -69,11 +69,47 @@ class Starboard(commands.Cog):
         if not accessible(source, interaction, self.board):
             error = "除外・掲載先以外で、依頼者とBotが履歴を読めるチャンネルまたは公開スレッドを指定してください。"
             raise ArgumentError(error)
+        if not role_can_read(source, self.board.role_id):
+            error = "基準ロールが元の履歴を読めません。/starboard role で設定を確認してください。"
+            raise ArgumentError(error)
+
+    def role_status(self, guild: discord.Guild) -> str:
+        """管理者に現在の判定基準と、ロール削除時の対処方法を伝える。"""
+        if self.board.role_id is None:
+            return "基準ロールは未設定です。掲載先を閲覧できる全員が元の履歴を読めるか確認します。"
+        role = guild.get_role(self.board.role_id)
+        if role is None:
+            return "基準ロールが見つかりません。/starboard role で再設定または解除するまで掲載を停止します。"
+        return f"基準ロールは {role.mention} です。このロールが履歴を読める場所を対象にします。"
+
+    def check_reference_role(self, guild: discord.Guild | None) -> None:
+        """削除されたロールのまま設定や履歴処理を開始しない。"""
+        if guild and self.board.role_id is not None and guild.get_role(self.board.role_id) is None:
+            raise ArgumentError(self.role_status(guild))
+
+    @starboard.command(name="role", description="殿堂入りの基準ロールを設定します。引数なしで現在の設定を確認できます。")
+    @app_commands.describe(role="元投稿の履歴を読めるかを判定するロール", reset="基準ロールを解除して全員判定に戻す")
+    async def reference_role(self, interaction: Interaction, role: discord.Role | None = None, *, reset: bool = False) -> None:
+        """掲載設定から独立して基準ロールを設定・確認・解除する。"""
+        guild = interaction.guild
+        if guild is None:
+            error = "サーバー内で実行してください。"
+            raise ArgumentError(error)
+        if role is not None and reset:
+            error = "ロールの指定と解除は同時にできません。"
+            raise ArgumentError(error)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if role is not None or reset:
+            await self.board.set_reference_role(role)
+        await interaction.edit_original_response(
+            content=self.role_status(guild), allowed_mentions=discord.AllowedMentions.none()
+        )
 
     @starboard.command(name="setup", description="サーバー全体または指定した場所の殿堂入り投稿をここに掲載します。")
     @app_commands.describe(source=PERIOD["source"])
     async def configure(self, interaction: Interaction, source: TextChannel | Thread | None = None) -> None:
         """実行した場所を掲載先に設定する。"""
+        self.check_reference_role(interaction.guild)
         if source:
             self.check_source(interaction, source)
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -121,6 +157,7 @@ class Starboard(commands.Cog):
 
     async def check_scan(self, interaction: Interaction, source: Channel | None, job: Scan) -> None:
         """個別指定とサーバー全体のどちらも設定済みの掲載先からのみ書き込む。"""
+        self.check_reference_role(interaction.guild)
         if source:
             self.check_source(interaction, source)
         if job.mode == "preview":
@@ -131,7 +168,7 @@ class Starboard(commands.Cog):
             raise ArgumentError(error)
         target = await self.board.channel(route.target_id)
         if source:
-            validate_pair(source, target)
+            validate_pair(source, target, role_id=self.board.role_id)
         else:
             validate_target(target)
 
