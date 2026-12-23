@@ -46,9 +46,9 @@ def _preview_text(text: str, limit: int | None = None) -> str:
     return "".join(parts)
 
 
-def reply_preview(text: str) -> str:
+def reply_preview(text: str, *, limit: int = REPLY_PREVIEW_LENGTH) -> str:
     """返信元の発言を、URLや絵文字の途中で切らずに1行にまとめる。"""
-    return _preview_text(text, REPLY_PREVIEW_LENGTH).replace("\n", "").replace("\r", "").rstrip()
+    return _preview_text(text, limit).replace("\n", "").replace("\r", "").rstrip()
 
 
 def format_reply_prefix(name: str, text: str, url: str) -> str:

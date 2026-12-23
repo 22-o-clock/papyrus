@@ -9,11 +9,12 @@ from discord import ui
 from PIL import Image
 
 from core.tools.discord_markdown import discord_length, link_around_emoji
-from core.tools.replies import reply_preview
+from core.tools.replies import REPLY_PREVIEW_LENGTH, reply_preview
 
 MIN_PEOPLE = 5
 MAX_TEXT = 1200
 MAX_FORMATTED_TEXT = 3000
+QUOTE_PREVIEW_LENGTH = 40
 MAX_QUOTE = 400
 type Channel = discord.TextChannel | discord.Thread
 
@@ -109,11 +110,13 @@ def _quote(message: discord.Message) -> str:
     if not reference or reference.channel_id != message.channel.id or not isinstance(reference.resolved, discord.Message):
         return ""
     reply = reference.resolved
-    preview = reply_preview(reply.clean_content).strip()
-    quote = link_around_emoji(preview, reply.jump_url)
-    if reply.jump_url not in quote or discord_length(quote) > MAX_QUOTE:
-        quote = f"[返信元を見る]({reply.jump_url})"
-    return f"> {quote}\n"
+    # 絵文字でリンクが分割されて長くなる場合は、従来の短い引用を試す。
+    for limit in (QUOTE_PREVIEW_LENGTH, REPLY_PREVIEW_LENGTH):
+        preview = reply_preview(reply.clean_content, limit=limit).strip()
+        quote = link_around_emoji(preview, reply.jump_url)
+        if reply.jump_url in quote and discord_length(quote) <= MAX_QUOTE:
+            return f"> {quote}\n"
+    return f"> [返信元を見る]({reply.jump_url})\n"
 
 
 def _body(message: discord.Message) -> str:
