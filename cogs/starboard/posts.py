@@ -33,16 +33,28 @@ def readable(channel: Channel | discord.ForumChannel, member: discord.Member | d
     return permissions.view_channel and permissions.read_message_history
 
 
-def can_share(source: Channel, target: Channel) -> bool:
-    """元投稿を読めない人が掲載先で読めてしまう組み合わせを拒否する。"""
+def role_can_read(source: Channel, role_id: int | None) -> bool:
+    """基準ロールが指定されている場合は、そのロールで元の履歴が読めることを求める。"""
+    if role_id is None:
+        return True
+    role = source.guild.get_role(role_id)
+    return role is not None and readable(source, role)
+
+
+def can_share(source: Channel, target: Channel, *, role_id: int | None = None) -> bool:
+    """掲載先との共通の制限を確認し、公開範囲は基準ロールまたは従来の全員判定で決める。"""
     guild = source.guild
     if guild.id != target.guild.id or source.id == target.id or (source.is_nsfw() and not target.is_nsfw()):
         return False
     if any(isinstance(place, discord.Thread) and place.is_private() for place in (source, target)):
         return False
-    if not guild.chunked or not readable(source, guild.me):
+    if not readable(source, guild.me):
         return False
-    if target.permissions_for(guild.default_role).view_channel and not readable(source, guild.default_role):
+    if role_id is not None:
+        return role_can_read(source, role_id)
+    if not guild.chunked or (
+        target.permissions_for(guild.default_role).view_channel and not readable(source, guild.default_role)
+    ):
         return False
     return all(not target.permissions_for(member).view_channel or readable(source, member) for member in guild.members)
 

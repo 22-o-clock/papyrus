@@ -15,7 +15,7 @@ import discord
 
 from core.exception import ArgumentError
 
-from .posts import candidate, top_reaction
+from .posts import candidate, role_can_read, top_reaction
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -80,6 +80,7 @@ class Scan:
     published: list[tuple[int, int]] | None = None
     source_count: int | None = None
     skipped: int = 0
+    denied: int = 0
     started: float | None = None
     timed_out: bool = False
 
@@ -157,7 +158,7 @@ class Scan:
     async def consume(self, board: Board, pending: Pending, on_sample: SampleHandler | None) -> None:
         """投稿単位で完了を確定し、除外設定の変更を反映する。"""
         (source_id, message_id, message), check = pending
-        if message and board.excluded(message.channel):
+        if message and (board.excluded(message.channel) or not role_can_read(message.channel, board.role_id)):
             self.counts["対象外"] += 1
         elif check and message:
             await self.preview(board, message, await check, on_sample)
@@ -215,13 +216,23 @@ class Scan:
             text += f"\n{date:%Y-%m-%d %H:%M} JST の投稿まで確認済み"
         return text
 
+    def empty_reason(self) -> str:
+        """履歴を読めなかった場合と掲載済みの投稿がなかった場合を区別する。"""
+        if self.denied:
+            return "掲載できる場所がありません。/starboard role で基準ロールと閲覧権限を確認してください。"
+        if self.mode == "sync" and not self.published:
+            return "指定期間に掲載記録がありません。"
+        return "対象の履歴がありません。閲覧権限・掲載先・/starboard exclusions を確認してください。"
+
     def summary(self) -> str:
         """処理件数と、必要なら再開方法を表示する。"""
         text = f"確認 {self.checked}件"
         if self.source_count is not None:
             text = f"対象 {self.source_count}か所 / {text}"
-        if self.skipped:
-            text += f" / 取得できない場所 {self.skipped}か所"
+        reasons = (("公開範囲で除外", self.denied), ("取得できない場所", self.skipped))
+        text += "".join(f" / {label} {count}か所" for label, count in reasons if count)
+        if self.source_count == 0:
+            return f"{text}\n{self.empty_reason()}"
         if self.mode == "preview":
             text += f" / 候補 {self.counts['候補']}件 (先頭{PREVIEW_LIMIT}件まで表示、掲載なし)"
         else:

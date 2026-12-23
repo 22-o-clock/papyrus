@@ -300,6 +300,105 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         await self.board.refresh(10, 100, deleted=True)
         self.post.delete.assert_awaited_once()
 
+    def make_reference_role(self) -> Mock:
+        """指定したロールとPapyrusだけが履歴を読める状態にする。"""
+        guild = self.source.guild
+        role = Mock(spec=discord.Role, guild=guild, id=45, mention="<@&45>")
+        guild.get_role.side_effect = {role.id: role}.get
+        self.source.permissions_for.side_effect = lambda who: Mock(
+            view_channel=True, read_message_history=who in (role, guild.me)
+        )
+        return role
+
+    async def test_reference_role_replaces_only_audience_check(self) -> None:
+        """全員判定で外れる投稿を掲載できても、Botの履歴権限や公開範囲の制限は必須。"""
+        role = self.make_reference_role()
+        self.assertFalse(can_share(self.source, self.target))
+        await self.board.set_reference_role(role)
+        self.store.set_reference_role.assert_awaited_once_with(1, 45)
+        self.assertEqual(await self.board.refresh(10, 100), "新規")
+        self.target.is_private.return_value = True
+        self.assertFalse(can_share(self.source, self.target, role_id=role.id))
+        self.target.is_private.return_value = False
+        self.source.is_nsfw.return_value = True
+        self.target.is_nsfw.return_value = False
+        self.assertFalse(can_share(self.source, self.target, role_id=role.id))
+        self.source.is_nsfw.return_value = False
+        self.source.permissions_for.side_effect = lambda who: Mock(view_channel=True, read_message_history=who is role)
+        self.assertFalse(can_share(self.source, self.target, role_id=role.id))
+        self.assertEqual(await self.board.refresh(10, 100), "対象外")
+        self.post.edit.assert_not_awaited()
+        await self.board.set_reference_role(None)
+        self.store.set_reference_role.assert_awaited_with(1, None)
+        self.assertIsNone(self.board.role_id)
+
+    async def test_reference_role_lost_while_rendering(self) -> None:
+        """カードの準備中にロールが削除された場合も送信しない。"""
+        await self.board.set_reference_role(self.make_reference_role())
+
+        async def remove_role(message: discord.Message, top: TopReaction) -> discord.ui.LayoutView:
+            self.source.guild.get_role.side_effect = lambda _: None
+            return render_post(message, top)
+
+        with patch.object(self.board, "render", side_effect=remove_role):
+            self.assertEqual(await self.board.refresh(10, 100), "対象外")
+        self.target.send.assert_not_awaited()
+
+    async def test_reference_role_applies_to_all_scans_and_live_reactions(self) -> None:
+        """基準ロールの権限を変更したら、各コマンドとリアルタイム判定に直ちに反映する。"""
+        guild = self.source.guild
+        role = self.make_reference_role()
+        self.source.is_nsfw.return_value = False
+        guild.channels = guild.text_channels = [self.source]
+        guild.threads = []
+        self.source.archived_threads.return_value = MagicMock()
+        self.store.published.return_value = [(10, 100)]
+        interaction = Mock(guild=guild, channel=self.target, user=Mock(spec=discord.Member))
+        await self.board.set_reference_role(role)
+        for granted in (True, False):
+            role_rights = Mock(view_channel=True, read_message_history=granted)
+            self.source.permissions_for.side_effect = lambda who, rights=role_rights: (
+                rights if who is role else Mock(view_channel=True, read_message_history=who in (guild.me, interaction.user))
+            )
+            for job in (Scan("preview"), Scan("backfill"), Scan("sync")):
+                sources = await server_sources(self.board, interaction, job, (0, 200))
+                self.assertEqual(sources, [self.source] if granted else [])
+                if not granted:
+                    self.assertIn("公開範囲で除外 1か所", job.summary())
+                    self.assertIn("/starboard role", job.summary())
+        self.assertEqual(await self.board.refresh(10, 100), "対象外")
+        self.source.fetch_message.assert_not_awaited()
+
+    async def test_reference_role_command_and_missing_role(self) -> None:
+        """設定を復元し、削除されたロールでは公開せず、管理者が明示的に解除できる。"""
+        cog = object.__new__(Starboard)
+        cog.board = self.board
+        guild = self.source.guild
+        role = Mock(spec=discord.Role, guild=guild, id=45, mention="<@&45>")
+        guild.get_role.return_value = role
+        interaction = Mock(guild=guild, response=AsyncMock(), edit_original_response=AsyncMock())
+        action = AsyncMock(wraps=Starboard.reference_role.callback)
+        await action(cog, interaction, role)
+        self.assertIn(role.mention, interaction.edit_original_response.await_args.kwargs["content"])
+        await action(cog, interaction)
+        self.store.set_reference_role.assert_awaited_once_with(1, 45)
+        with self.assertRaises(ArgumentError):
+            await action(cog, interaction, role, reset=True)
+        with self.assertRaises(ArgumentError):
+            await self.board.set_reference_role(Mock(guild=Mock(id=999)))
+        self.store.initialize.return_value = (self.board.routes, set(), role.id)
+        self.board.role_id = None
+        await cog.cog_load()
+        self.assertEqual(self.board.role_id, role.id)
+        guild.get_role.return_value = None
+        with self.assertRaises(ArgumentError):
+            await cog.check_scan(interaction, None, Scan("preview"))
+        self.assertEqual(await self.board.refresh(10, 100), "対象外")
+        self.target.send.assert_not_awaited()
+        await action(cog, interaction, reset=True)
+        self.assertIsNone(self.board.role_id)
+        self.assertEqual(await self.board.refresh(10, 100), "新規")
+
     async def test_server_route_exclusions_and_deletion(self) -> None:
         """新しいスレッドを自動で扱い、親・子の除外を個別に維持する。"""
         await self.board.configure(None, self.target, enabled=True)

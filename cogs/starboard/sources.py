@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import discord
 
 from .history import HISTORY_CONCURRENCY
-from .posts import can_share, readable
+from .posts import can_share, readable, role_can_read
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -44,7 +44,7 @@ async def server_sources(board: Board, interaction: discord.Interaction, job: Sc
     if guild is None or not isinstance(target, discord.TextChannel | discord.Thread):
         return []
     preview = job.mode == "preview"
-    found: dict[int, Channel] = {}
+    found: list[Channel] = []
 
     def eligible(place: Channel | discord.ForumChannel) -> bool:
         """開発用の本人限定プレビューだけは通常チャンネルも参照できる。"""
@@ -54,17 +54,20 @@ async def server_sources(board: Board, interaction: discord.Interaction, job: Sc
         places = await published_sources(board, job, target, span)
     else:
         places = await histories(guild, job, span, eligible)
-    for place in places:
-        if place.id in found or not eligible(place):
+    for place in {p.id: p for p in places}.values():
+        if not eligible(place):
             continue
         route = board.route_for(place.id)
         if not preview and (not route or not route.enabled or route.target_id != target.id):
             continue
-        if (not preview or (route and route.target_id == target.id)) and not can_share(place, target):
+        check_target = not preview or (route is not None and route.target_id == target.id)
+        permitted = can_share(place, target, role_id=board.role_id) if check_target else role_can_read(place, board.role_id)
+        if not permitted:
+            job.denied += 1
             continue
-        found[place.id] = place
+        found.append(place)
     job.source_count = len(found)
-    return list(found.values())
+    return found
 
 
 async def published_sources(board: Board, job: Scan, target: Channel, span: tuple[int, int]) -> list[Channel]:
