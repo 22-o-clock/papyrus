@@ -122,6 +122,25 @@ class PeopleTest(unittest.IsolatedAsyncioTestCase):
         msg.reference.resolved = None
         self.assertEqual(card_text(render_post(msg, top))[0], msg.clean_content)
 
+    def test_reply_preview_uses_35_characters(self) -> None:
+        """35文字までは全文を表示し、末尾の絵文字やドメインは途中で切らない。"""
+        msg = message()
+        reply = message()
+        msg.reference = Mock(channel_id=10, resolved=reply)
+        url = reply.jump_url
+        prefix = "あ" * 34
+        for text, quote in (
+            (prefix + "い", f"[{prefix}い]({url})"),
+            (prefix + "いう", f"[{prefix}い…]({url})"),
+            (prefix + "👩‍💻続き", f"[{prefix}]({url})👩‍💻[…]({url})"),
+            (prefix + "https://example.com/path 続き", f"[{prefix}example.com…]({url})"),
+            ("あ" * 20 + "🍎い" * 10, f"[{'あ' * 20}…]({url})"),
+        ):
+            with self.subTest(text=text):
+                reply.clean_content = text
+                body = card_text(render_post(msg, TopReaction("👏", 6)))[0]
+                self.assertEqual(body, f"> {quote}\n**朝の海です**")
+
     def test_original_timestamp_after_edit(self) -> None:
         """編集後も投稿者欄に元の投稿時刻を使う。"""
         msg = message()
