@@ -30,7 +30,7 @@ PREVIEW_LIMIT = 3
 REACTION_CONCURRENCY = 3
 HISTORY_BUFFER = 100
 HISTORY_CONCURRENCY = 4
-type Mode = Literal["preview", "compare", "backfill", "sync"]
+type Mode = Literal["preview", "compare", "backfill", "sync", "rebuild"]
 type ReactionResult = ReactionSummary | Literal["失敗"] | None
 type Item = tuple[int, int, discord.Message | None]
 type Pending = tuple[Item, asyncio.Task[ReactionResult] | None]
@@ -83,6 +83,7 @@ class Scan:
     denied: int = 0
     started: float | None = None
     timed_out: bool = False
+    candidates: list[tuple[int, int]] = field(default_factory=list)
     unmatched: set[int] = field(default_factory=set)
 
     async def prepare_comparison(self, board: Board, source_id: int | None, span: tuple[int, int]) -> None:
@@ -163,7 +164,7 @@ class Scan:
                 async for item in items:
                     message = item[2]
                     check = None
-                    if self.mode in ("preview", "compare") and message and candidate(message, threshold):
+                    if self.mode in ("preview", "compare", "rebuild") and message and candidate(message, threshold):
                         check = reads.create_task(inspect_reactions(message, slots, threshold))
                     await queue.put((item, check))
         finally:
@@ -177,6 +178,9 @@ class Scan:
             self.counts["失敗"] += 1
         elif top:
             self.counts["候補"] += 1
+            if self.mode == "rebuild":
+                self.candidates.append((message.channel.id, message.id))
+                return
             if self.mode == "compare":
                 if message.id in self.unmatched:
                     self.unmatched.remove(message.id)
@@ -267,6 +271,8 @@ class Scan:
         text += "".join(f" / {label} {count}か所" for label, count in reasons if count)
         if self.source_count == 0:
             return f"{text}\n{self.empty_reason()}"
+        if self.mode == "rebuild":
+            return text + f" / 候補 {self.counts['候補']}件 (確認のみ)"
         if self.mode in ("preview", "compare"):
             scope = "新規候補の" if self.mode == "compare" else ""
             text += f" / 候補 {self.counts['候補']}件 ({scope}先頭{PREVIEW_LIMIT}件まで表示、掲載なし)"

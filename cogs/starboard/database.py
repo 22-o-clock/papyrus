@@ -64,6 +64,16 @@ class Entry(Base):
     post_id: Mapped[int] = mapped_column(BigInteger)
 
 
+class PendingCard(Base):
+    """再構築の途中で作成したカード、または切替後に削除を待つ旧カード。"""
+
+    __tablename__ = "starboard_pending_cards"
+    __table_args__ = ({"schema": TALKDATA_SCHEMA},)
+
+    post_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    target_id: Mapped[int] = mapped_column(BigInteger)
+
+
 class BoardStore:
     """実行環境ごとのスキーマに設定と掲載履歴を保持する。"""
 
@@ -84,7 +94,9 @@ class BoardStore:
             connection = await session.connection()
             await connection.run_sync(
                 Base.metadata.create_all,
-                tables=[cast("Table", model.__table__) for model in (Route, Entry, Exclusion, ReferenceRole, Threshold)],
+                tables=[
+                    cast("Table", model.__table__) for model in (Route, Entry, Exclusion, ReferenceRole, Threshold, PendingCard)
+                ],
             )
             routes = {route.source_id: route for route in await session.scalars(select(Route))}
             exclusions = set(await session.scalars(select(Exclusion.channel_id)))
@@ -141,3 +153,35 @@ class BoardStore:
             if source_id is not None:
                 query = query.where(Entry.source_id == source_id)
             return [(sid, mid) for sid, mid in await session.execute(query.order_by(Entry.message_id))]
+
+    async def cards(self) -> dict[tuple[int, int], int]:
+        """掲載順で元投稿と掲載カードの対応を返す。"""
+        async with self.session() as session:
+            rows = await session.scalars(select(Entry).order_by(Entry.post_id))
+            return {(row.source_id, row.message_id): row.post_id for row in rows}
+
+    async def pending_cards(self, target_id: int) -> set[int]:
+        """中断後も回収できるよう、現在の掲載カード以外の削除待ちIDを返す。"""
+        async with self.session() as session:
+            query = select(PendingCard.post_id).where(
+                PendingCard.target_id == target_id, PendingCard.post_id.not_in(select(Entry.post_id))
+            )
+            return set(await session.scalars(query))
+
+    async def stage_card(self, target_id: int, post_id: int) -> None:
+        """新カードを切り替え前の仮投稿として記録する。"""
+        async with self.session() as session:
+            session.add(PendingCard(target_id=target_id, post_id=post_id))
+
+    async def forget_card(self, post_id: int) -> None:
+        """削除を確認したカードだけを回収対象から外す。"""
+        async with self.session() as session:
+            await session.execute(delete(PendingCard).where(PendingCard.post_id == post_id))
+
+    async def switch_cards(self, target_id: int, replacements: dict[tuple[int, int], int], previous: set[int]) -> None:
+        """全件の送信後、掲載記録と削除対象を同じトランザクションで切り替える。"""
+        async with self.session() as session:
+            await session.execute(delete(PendingCard).where(PendingCard.post_id.in_(list(replacements.values()))))
+            session.add_all(PendingCard(target_id=target_id, post_id=pid) for pid in previous)
+            await session.execute(delete(Entry).where(Entry.post_id.in_(previous)))
+            session.add_all(Entry(source_id=sid, message_id=mid, post_id=pid) for (sid, mid), pid in replacements.items())

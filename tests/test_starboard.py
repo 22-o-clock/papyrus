@@ -13,6 +13,7 @@ from cogs.starboard.board import Board
 from cogs.starboard.database import BoardStore, Route
 from cogs.starboard.history import JST, REACTION_CONCURRENCY, Scan, bounds
 from cogs.starboard.posts import ReactionSummary, can_share, candidate, render_post, summarize_reactions
+from cogs.starboard.rebuild import RebuildView, apply_plan, plan_rebuild
 from cogs.starboard.sources import server_sources
 from cogs.starboard.starboard import Starboard
 from core.exception import ArgumentError
@@ -604,6 +605,88 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.board.refresh(10, 100), "対象外")
         self.msg.reactions = [reaction("👍", 2)]
         self.assertEqual(await self.board.refresh(10, 100), "新規")
+
+    async def test_rebuild_plan_preserves_ordered_prefix(self) -> None:
+        """実行前はIDだけを照合し、候補の欠落や後続期間の掲載があれば止める。"""
+        self.store.cards.return_value = {(10, 90): 20, (10, 100): 21, (10, 103): 22}
+        self.store.pending_cards.return_value = set()
+        self.source.history.return_value = MagicMock()
+        self.source.history.return_value.__aiter__.return_value = [self.msg]
+        job = Scan("rebuild")
+        await job.run(self.board, self.source, (95, 200))
+        self.assertEqual(job.candidates, [(10, 100)])
+        with self.assertRaises(ArgumentError):
+            await plan_rebuild(self.board, 11, job, (95, 200))
+        job.candidates.extend([(10, 103), (10, 101)])
+        plan = await plan_rebuild(self.board, 11, job, (95, 200))
+        self.assertEqual(plan.keep, 1)
+        self.assertEqual(plan.previous, {22})
+        self.assertEqual(plan.candidates, ((10, 100), (10, 101), (10, 103)))
+        with self.assertRaises(ArgumentError):
+            await plan_rebuild(self.board, 11, job, (95, 103))
+        job.timed_out = True
+        with self.assertRaises(ArgumentError):
+            await plan_rebuild(self.board, 11, job, (95, 200))
+        self.target.send.assert_not_awaited()
+        self.post.delete.assert_not_awaited()
+
+    async def test_rebuild_replaces_after_delivery(self) -> None:
+        """作成後に一括切替し、登録済みの自分のカードだけを削除する。"""
+        self.store.cards.return_value = {(10, 100): 21, (10, 103): 22}
+        self.store.pending_cards.side_effect = [{30}, {22, 30, 31}]
+        job = Scan("rebuild", candidates=[(10, 100), (10, 101), (10, 103)])
+        plan = await plan_rebuild(self.board, 11, job, (0, 200))
+        self.target.send.side_effect = [AsyncMock(id=41), AsyncMock(id=42)]
+        self.source.is_nsfw.return_value = False
+        interaction = Mock(user=Mock(spec=discord.Member), channel=self.target)
+        old = AsyncMock(author=self.bot.user, webhook_id=None)
+        foreign = AsyncMock(author=Mock(id=999), webhook_id=None)
+        self.target.fetch_message = AsyncMock(side_effect=[old, foreign])
+        remaining = await apply_plan(self.board, interaction, plan)
+        self.assertEqual(remaining, 1)
+        self.post.edit.assert_awaited_once()
+        self.assertEqual(self.store.stage_card.await_count, 2)
+        self.store.switch_cards.assert_awaited_once_with(11, {(10, 101): 41, (10, 103): 42}, {22})
+        old.delete.assert_awaited_once()
+        foreign.delete.assert_not_awaited()
+        self.store.forget_card.assert_awaited_once_with(22)
+
+    async def test_rebuild_interrupted_preserves_old_posts(self) -> None:
+        """投稿失敗で既存の対応を変えず、一時カードだけを片付ける。"""
+        self.store.cards.return_value = {(10, 103): 22}
+        self.store.pending_cards.side_effect = [set(), {41}]
+        job = Scan("rebuild", candidates=[(10, 101), (10, 103)])
+        plan = await plan_rebuild(self.board, 11, job, (0, 200))
+        self.source.is_nsfw.return_value = False
+        interaction = Mock(user=Mock(spec=discord.Member), channel=self.target)
+        self.target.send.side_effect = [AsyncMock(id=41), RuntimeError("send failed")]
+        self.target.fetch_message = AsyncMock(return_value=AsyncMock(author=self.bot.user, webhook_id=None))
+        with self.assertRaises(RuntimeError):
+            await apply_plan(self.board, interaction, plan)
+        self.store.switch_cards.assert_not_awaited()
+        self.target.fetch_message.assert_awaited_once_with(41)
+        self.store.forget_card.assert_awaited_once_with(41)
+        self.post.delete.assert_not_awaited()
+
+    async def test_rebuild_requires_confirmation_and_same_state(self) -> None:
+        """他人の操作と設定変更後の確認を拒否する。"""
+        self.board.routes[1] = self.board.routes[10]
+        self.store.cards.return_value = {(10, 103): 22}
+        self.store.pending_cards.return_value = set()
+        job = Scan("rebuild", candidates=[(10, 101), (10, 103)])
+        plan = await plan_rebuild(self.board, 11, job, (0, 200))
+        cog = object.__new__(Starboard)
+        cog.board = self.board
+        cog.scan_lock = asyncio.Lock()
+        view = RebuildView(cog, 42, job, plan)
+        interaction = Mock(channel_id=11, user=Mock(id=7), response=AsyncMock())
+        await view.confirm.callback(interaction)
+        interaction.response.send_message.assert_awaited_once()
+        self.assertFalse(view.used)
+        await self.board.set_threshold(6)
+        with self.assertRaises(ArgumentError):
+            await view.execute(interaction)
+        self.target.send.assert_not_awaited()
 
     async def test_compare_only_samples_additions(self) -> None:
         """掲載記録との差分を集計し、掲載も取り下げも行わない。"""

@@ -19,6 +19,7 @@ from .board import Board, validate_pair, validate_target
 from .database import BoardStore
 from .history import DEFAULT_DAYS, SCAN_SECONDS, Scan, bounds
 from .posts import DEFAULT_THRESHOLD, divider_file, role_can_read
+from .rebuild import RebuildView, plan_rebuild
 from .sources import accessible, server_sources
 
 if TYPE_CHECKING:
@@ -243,7 +244,33 @@ class Starboard(commands.Cog):
                 reporter.cancel()
                 await asyncio.gather(reporter, return_exceptions=True)
             logger.info("Starboard %s checked %d messages in %.1fs", job.mode, job.checked, monotonic() - started)
-            await interaction.edit_original_response(content=f"{label}　{job.final_summary()}", allowed_mentions=mentions)
+            await self.finish_scan(interaction, label, job, span)
+
+    async def finish_scan(self, interaction: Interaction, label: str, job: Scan, span: tuple[int, int]) -> None:
+        """完全に走査できた再構築だけ、操作した管理者に確認ボタンを表示する。"""
+        text = f"{label}　{job.final_summary()}"
+        view = None
+        if job.mode == "rebuild":
+            try:
+                plan = await plan_rebuild(self.board, interaction.channel_id or 0, job, span)
+            except ArgumentError as exc:
+                text += f"\n{exc}"
+            else:
+                if plan.candidates or plan.pending:
+                    text += "\n" + plan.describe()
+                    view = RebuildView(self, interaction.user.id, job, plan)
+                else:
+                    text += "\n再構築する投稿はありません。"
+        if view is not None:
+            await interaction.edit_original_response(content=text, view=view, allowed_mentions=discord.AllowedMentions.none())
+        else:
+            await interaction.edit_original_response(content=text, allowed_mentions=discord.AllowedMentions.none())
+
+    @starboard.command(name="rebuild", description="掲載先で元投稿の日時順に再構築します。件数を確認してから実行できます。")
+    @app_commands.describe(start="開始日 YYYY-MM-DD (日本時間)", end=PERIOD["end"])
+    async def rebuild(self, interaction: Interaction, start: str, end: str | None = None) -> None:
+        """確認までは元投稿のIDだけを集計し、掲載も削除もしない。"""
+        await self.scan(interaction, None, Scan("rebuild"), bounds(start, end, None))
 
     @starboard.command(name="preview", description="過去の殿堂入り候補を自分だけに表示します。掲載は行いません。")
     @app_commands.describe(**PERIOD)

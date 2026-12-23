@@ -177,7 +177,10 @@ class Board:
         """リアクションの増減を差分加算せず、投稿を再取得して同じ掲載先へ反映する。"""
         if not self.route_for(source_id):
             return "対象外"
-        async with self.locks[source_id]:
+        # 再構築の切替中は新しい更新を待たせ、完了後に最新の状態を取得する。
+        async with self.settings_lock:
+            lock = self.locks[source_id]
+        async with lock:
             route = self.route_for(source_id)
             if not route or (not route.enabled and not deleted):
                 return "停止中"
