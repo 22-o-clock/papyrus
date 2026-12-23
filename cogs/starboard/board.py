@@ -15,7 +15,7 @@ import discord
 from core.exception import ArgumentError
 
 from .database import Route
-from .posts import can_share, divider_file, render_post, summarize_reactions
+from .posts import DEFAULT_THRESHOLD, can_share, divider_file, render_post, summarize_reactions
 
 if TYPE_CHECKING:
     from discord.ext import commands
@@ -40,6 +40,7 @@ class Board:
         self.routes: dict[int, Route] = {}
         self.exclusions: set[int] = set()
         self.role_id: int | None = None
+        self.threshold = DEFAULT_THRESHOLD
         self.settings_lock = asyncio.Lock()
         self.locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.emoji_lock = asyncio.Lock()
@@ -86,6 +87,15 @@ class Board:
     def route_for(self, source_id: int) -> Route | None:
         """個別の掲載先があれば優先し、新設された場所にも全体設定を適用する。"""
         return self.routes.get(source_id) or self.routes.get(self.guild_id)
+
+    async def set_threshold(self, people: int) -> None:
+        """サーバーの必要人数を保存し、次回の判定から使う。"""
+        if people < 1:
+            error = "必要人数は1人以上を指定してください。"
+            raise ArgumentError(error)
+        async with self.settings_lock:
+            await self.store.set_threshold(self.guild_id, people)
+            self.threshold = people
 
     async def set_reference_role(self, role: discord.Role | None) -> None:
         """サーバー全体の基準ロールを保存し、次の掲載判定から反映する。"""
@@ -167,7 +177,10 @@ class Board:
         """リアクションの増減を差分加算せず、投稿を再取得して同じ掲載先へ反映する。"""
         if not self.route_for(source_id):
             return "対象外"
-        async with self.locks[source_id]:
+        # 再構築の切替中は新しい更新を待たせ、完了後に最新の状態を取得する。
+        async with self.settings_lock:
+            lock = self.locks[source_id]
+        async with lock:
             route = self.route_for(source_id)
             if not route or (not route.enabled and not deleted):
                 return "停止中"
@@ -184,9 +197,12 @@ class Board:
     async def update_post(self, target: Channel, source_id: int, message_id: int, previous: int | None) -> str:
         """個別設定のない場所でも現在の権限・公開範囲を確認してから掲載する。"""
         source = self.bot.get_channel(source_id) or await self.bot.fetch_channel(source_id)
-        if not isinstance(source, discord.TextChannel | discord.Thread) or not self.allowed(source) or self.excluded(source):
-            return "対象外"
-        if isinstance(source, discord.Thread) and (source.is_private() or source.parent is None):
+        if (
+            not isinstance(source, discord.TextChannel | discord.Thread)
+            or not self.allowed(source)
+            or self.excluded(source)
+            or (isinstance(source, discord.Thread) and (source.is_private() or source.parent is None))
+        ):
             return "対象外"
         if (source_id not in self.routes or self.role_id is not None) and not can_share(source, target, role_id=self.role_id):
             return "対象外"
@@ -194,11 +210,15 @@ class Board:
             message = await source.fetch_message(message_id)
         except discord.NotFound:
             message = None
-        if message and (top := await summarize_reactions(message)):
+        threshold = self.threshold
+        top = await summarize_reactions(message, threshold) if message else None
+        if threshold != self.threshold:
+            return "対象外"
+        if message and top:
             validate_pair(source, target, role_id=self.role_id)
             view = await self.render(message, top)
             # 外部絵文字の登録待ちに権限や基準ロールが変更される場合がある。
-            if not can_share(source, target, role_id=self.role_id):
+            if threshold != self.threshold or not can_share(source, target, role_id=self.role_id):
                 return "対象外"
             return await self.publish(target, message, view, previous)
         return await self.withdraw(target, source_id, message_id, previous)

@@ -30,7 +30,7 @@ PREVIEW_LIMIT = 3
 REACTION_CONCURRENCY = 3
 HISTORY_BUFFER = 100
 HISTORY_CONCURRENCY = 4
-type Mode = Literal["preview", "compare", "backfill", "sync"]
+type Mode = Literal["preview", "compare", "backfill", "sync", "rebuild"]
 type ReactionResult = ReactionSummary | Literal["失敗"] | None
 type Item = tuple[int, int, discord.Message | None]
 type Pending = tuple[Item, asyncio.Task[ReactionResult] | None]
@@ -38,11 +38,11 @@ type SampleHandler = Callable[[discord.ui.LayoutView], Awaitable[None]]
 logger = getLogger(__name__)
 
 
-async def inspect_reactions(message: discord.Message, slots: asyncio.Semaphore) -> ReactionResult:
+async def inspect_reactions(message: discord.Message, slots: asyncio.Semaphore, threshold: int) -> ReactionResult:
     """候補の取得失敗を他の候補に波及させず、集計は投稿順に行う。"""
     async with slots:
         try:
-            return await summarize_reactions(message)
+            return await summarize_reactions(message, threshold)
         except discord.HTTPException:
             logger.warning("Starboard preview failed for message %s", message.id, exc_info=True)
             return "失敗"
@@ -83,6 +83,7 @@ class Scan:
     denied: int = 0
     started: float | None = None
     timed_out: bool = False
+    candidates: list[tuple[int, int]] = field(default_factory=list)
     unmatched: set[int] = field(default_factory=set)
 
     async def prepare_comparison(self, board: Board, source_id: int | None, span: tuple[int, int]) -> None:
@@ -155,7 +156,7 @@ class Scan:
             yield sid, mid, message
             await advance(sid)
 
-    async def prefetch(self, items: AsyncIterator[Item], queue: asyncio.Queue[Pending]) -> None:
+    async def prefetch(self, items: AsyncIterator[Item], queue: asyncio.Queue[Pending], threshold: int) -> None:
         """履歴を先読みし、掲載を伴わない人数確認だけを並行する。"""
         slots = asyncio.Semaphore(REACTION_CONCURRENCY)
         try:
@@ -163,8 +164,8 @@ class Scan:
                 async for item in items:
                     message = item[2]
                     check = None
-                    if self.mode in ("preview", "compare") and message and candidate(message):
-                        check = reads.create_task(inspect_reactions(message, slots))
+                    if self.mode in ("preview", "compare", "rebuild") and message and candidate(message, threshold):
+                        check = reads.create_task(inspect_reactions(message, slots, threshold))
                     await queue.put((item, check))
         finally:
             queue.shutdown()
@@ -177,6 +178,9 @@ class Scan:
             self.counts["失敗"] += 1
         elif top:
             self.counts["候補"] += 1
+            if self.mode == "rebuild":
+                self.candidates.append((message.channel.id, message.id))
+                return
             if self.mode == "compare":
                 if message.id in self.unmatched:
                     self.unmatched.remove(message.id)
@@ -196,7 +200,7 @@ class Scan:
             self.counts["対象外"] += 1
         elif check and message:
             await self.preview(board, message, await check, on_sample)
-        elif message is None or (self.mode == "backfill" and candidate(message)):
+        elif message is None or (self.mode == "backfill" and candidate(message, board.threshold)):
             try:
                 result = await board.refresh(source_id, message_id, existing=self.mode == "sync")
                 self.counts[result] += 1
@@ -218,7 +222,7 @@ class Scan:
         queue = asyncio.Queue[Pending](maxsize=HISTORY_BUFFER)
         sources = source if isinstance(source, list) else [source]
         items = self.sync_items(board, sources, span) if self.mode == "sync" else self.items(sources, span)
-        reader = asyncio.create_task(self.prefetch(items, queue))
+        reader = asyncio.create_task(self.prefetch(items, queue, board.threshold))
         try:
             while True:
                 try:
@@ -267,6 +271,8 @@ class Scan:
         text += "".join(f" / {label} {count}か所" for label, count in reasons if count)
         if self.source_count == 0:
             return f"{text}\n{self.empty_reason()}"
+        if self.mode == "rebuild":
+            return text + f" / 候補 {self.counts['候補']}件 (確認のみ)"
         if self.mode in ("preview", "compare"):
             scope = "新規候補の" if self.mode == "compare" else ""
             text += f" / 候補 {self.counts['候補']}件 ({scope}先頭{PREVIEW_LIMIT}件まで表示、掲載なし)"

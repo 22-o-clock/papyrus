@@ -18,7 +18,8 @@ from core.runtime_environment import get_runtime_environment
 from .board import Board, validate_pair, validate_target
 from .database import BoardStore
 from .history import DEFAULT_DAYS, SCAN_SECONDS, Scan, bounds
-from .posts import MIN_PEOPLE, divider_file, role_can_read
+from .posts import DEFAULT_THRESHOLD, divider_file, role_can_read
+from .rebuild import RebuildView, plan_rebuild
 from .sources import accessible, server_sources
 
 if TYPE_CHECKING:
@@ -49,7 +50,10 @@ class Starboard(commands.Cog):
 
     async def cog_load(self) -> None:
         """監視元と掲載先を復元する。"""
-        self.board.routes, self.board.exclusions, self.board.role_id = await self.board.store.initialize(self.board.guild_id)
+        self.board.routes, self.board.exclusions, self.board.role_id, threshold = await self.board.store.initialize(
+            self.board.guild_id
+        )
+        self.board.threshold = threshold if threshold is not None else DEFAULT_THRESHOLD
         logger.info("Loaded %d starboard routes", len(self.board.routes))
 
     async def interaction_check(self, interaction: Interaction) -> bool:
@@ -87,6 +91,26 @@ class Starboard(commands.Cog):
         if guild and self.board.role_id is not None and guild.get_role(self.board.role_id) is None:
             raise ArgumentError(self.role_status(guild))
 
+    @starboard.command(name="threshold", description="殿堂入りに必要な人数を設定します。引数なしで現在の人数を確認できます。")
+    @app_commands.describe(people=f"投稿者本人とBotを除く必要人数 (初期値は{DEFAULT_THRESHOLD}人)")
+    async def threshold(self, interaction: Interaction, people: app_commands.Range[int, 1, None] | None = None) -> None:
+        """走査の途中で判定条件を変えず、変更時も既掲載分は一括更新しない。"""
+        if people is not None:
+            if self.scan_lock.locked():
+                error = "履歴の処理が終わってから必要人数を変更してください。"
+                raise ArgumentError(error)
+            async with self.scan_lock:
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                await self.board.set_threshold(people)
+                await interaction.edit_original_response(
+                    content=f"殿堂入りの条件を{people}人以上に設定しました。既掲載分は次の判定時に更新します。"
+                    "過去分の差分は掲載先で /starboard compare を実行すると確認できます。"
+                )
+            return
+        await interaction.response.send_message(
+            f"現在の殿堂入り条件は、投稿者本人とBotを除く{self.board.threshold}人以上です。", ephemeral=True
+        )
+
     @starboard.command(name="role", description="殿堂入りの基準ロールを設定します。引数なしで現在の設定を確認できます。")
     @app_commands.describe(role="元投稿の履歴を読めるかを判定するロール", reset="基準ロールを解除して全員判定に戻す")
     async def reference_role(self, interaction: Interaction, role: discord.Role | None = None, *, reset: bool = False) -> None:
@@ -116,7 +140,8 @@ class Starboard(commands.Cog):
         target = await self.board.channel(interaction.channel_id or 0)
         await self.board.configure(source, target, enabled=True)
         await interaction.edit_original_response(
-            content=f"{source.mention if source else 'サーバー全体の対象チャンネル'} で本人とBotを除く{MIN_PEOPLE}人以上が"
+            content=f"{source.mention if source else 'サーバー全体の対象チャンネル'} で本人とBotを除く"
+            f"{self.board.threshold}人以上が"
             "絵文字の種類を問わず反応した投稿をここに掲載します。"
             "過去分は /starboard preview で確認し、backfill で掲載できます。",
         )
@@ -175,9 +200,9 @@ class Starboard(commands.Cog):
     async def scan(self, interaction: Interaction, source: Channel | None, job: Scan, span: tuple[int, int]) -> None:
         """同時走査と掲載先の取り違えを防ぎ、結果は実行者だけに返す。"""
         await self.check_scan(interaction, source, job)
-        label = source.mention if source else "サーバー全体"
+        label = f"{source.mention if source else 'サーバー全体'} (条件 {self.board.threshold}人以上)"
         if self.scan_lock.locked():
-            error = "別の履歴を処理中です。完了後に再実行してください。"
+            error = "別の集計または設定変更が終わってから再実行してください。"
             raise ArgumentError(error)
         mentions = discord.AllowedMentions.none()
 
@@ -219,7 +244,33 @@ class Starboard(commands.Cog):
                 reporter.cancel()
                 await asyncio.gather(reporter, return_exceptions=True)
             logger.info("Starboard %s checked %d messages in %.1fs", job.mode, job.checked, monotonic() - started)
-            await interaction.edit_original_response(content=f"{label}　{job.final_summary()}", allowed_mentions=mentions)
+            await self.finish_scan(interaction, label, job, span)
+
+    async def finish_scan(self, interaction: Interaction, label: str, job: Scan, span: tuple[int, int]) -> None:
+        """完全に走査できた再構築だけ、操作した管理者に確認ボタンを表示する。"""
+        text = f"{label}　{job.final_summary()}"
+        view = None
+        if job.mode == "rebuild":
+            try:
+                plan = await plan_rebuild(self.board, interaction.channel_id or 0, job, span)
+            except ArgumentError as exc:
+                text += f"\n{exc}"
+            else:
+                if plan.candidates or plan.pending:
+                    text += "\n" + plan.describe()
+                    view = RebuildView(self, interaction.user.id, job, plan)
+                else:
+                    text += "\n再構築する投稿はありません。"
+        if view is not None:
+            await interaction.edit_original_response(content=text, view=view, allowed_mentions=discord.AllowedMentions.none())
+        else:
+            await interaction.edit_original_response(content=text, allowed_mentions=discord.AllowedMentions.none())
+
+    @starboard.command(name="rebuild", description="掲載先で元投稿の日時順に再構築します。件数を確認してから実行できます。")
+    @app_commands.describe(start="開始日 YYYY-MM-DD (日本時間)", end=PERIOD["end"])
+    async def rebuild(self, interaction: Interaction, start: str, end: str | None = None) -> None:
+        """確認までは元投稿のIDだけを集計し、掲載も削除もしない。"""
+        await self.scan(interaction, None, Scan("rebuild"), bounds(start, end, None))
 
     @starboard.command(name="preview", description="過去の殿堂入り候補を自分だけに表示します。掲載は行いません。")
     @app_commands.describe(**PERIOD)
