@@ -1,0 +1,19 @@
+# Only include dependency manifests and runtime files.
+**
+!pyproject.toml
+!uv.lock
+!main.py
+!cogs/
+!cogs/**
+!core/
+!core/**
+!log/
+log/**
+!log/logging_conf.json
+**/.git
+**/.git/**
+**/.env*
+**/gha-creds-*.json
+**/__pycache__
+**/*.py[cod]
+**/.venv

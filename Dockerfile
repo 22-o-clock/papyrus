@@ -7,8 +7,6 @@ COPY pyproject.toml uv.lock ./
 
 RUN uv sync --frozen --no-install-project --no-dev
 
-COPY . .
-
 FROM python:3.13-slim-trixie
 
 ARG  USER_ID="10000"
@@ -21,7 +19,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH="${WORKDIR}/.venv/lib/python3.13/site-packages"
 
 WORKDIR ${WORKDIR}
-COPY --from=builder ${WORKDIR} ${WORKDIR}
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg=* \
     && apt-get clean \
@@ -30,7 +27,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd -g "${GROUP_ID}" "${USER_NAME}" && \
     useradd -l -u "${USER_ID}" -m "${USER_NAME}" -g "${USER_NAME}"
 
-COPY --from=builder --chown=${USER_NAME}:${USER_NAME} ${WORKDIR} ${WORKDIR}
+COPY --link --from=builder --chown=${USER_ID}:${GROUP_ID} ${WORKDIR}/.venv/ .venv/
+COPY --link --chown=${USER_ID}:${GROUP_ID} . .
 
 USER ${USER_ID}:${GROUP_ID}
 

@@ -30,6 +30,22 @@ Cogを読み込まず、カンマ区切りのCog名では指定したCogだけ�
 
 起動時には各Cogの必須環境変数をまとめて検証し、不足や形式不正がある場合はDiscordやDBへ接続する前に終了する。
 
+### デプロイと起動時間
+
+`main` 更新時は `docs/`、`tests/`、ルートの `README.md`・`AGENTS.md` だけの変更ならデプロイを省略する。
+通常はGHCRの `latest` に含まれるキャッシュを使う。ffmpegなどをキャッシュなしで再構築したい場合は
+GitHub Actionsの `Deploy Papyrus` を手動で実行する。
+実行時に新しいディレクトリやファイルが必要になった場合は `.dockerignore` の対象も確認する。
+
+設定とレジストリ認証情報は1回のSSH接続で標準入力から渡す。VMの処理は `.github/scripts/deploy.sh` にある。
+新しいイメージを取得してから稼働中のコンテナを入れ替える。Actionsの完了時点ではDiscordへの接続は未確認のため、
+Botのログで `Startup ready total=` を確認する。
+
+`LOG_LEVEL=INFO` では `cogs.startup` に `Startup stage=` と各処理の秒数を記録する。
+`before_setup` は `main()` 開始からDiscordログイン後の初期化開始まで、`cog.*` は各Cogの読み込み、
+`command_sync` はコマンド同期、`gateway_ready` は同期終了から初回の接続完了までを示す。
+合計時間にはPythonの起動とモジュールのインポートを含めず、再接続時には再計測しない。
+
 ### 現在の具体的な挙動
 
 #### Chatbotのテストチャンネル
