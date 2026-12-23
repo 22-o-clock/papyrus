@@ -83,6 +83,7 @@ AVAILABLE_COG_NAMES = (
     "remind",
     "speak",
     "spotify_embed",
+    "starboard",
     "talkdata",
     "voice",
     "voicevox",

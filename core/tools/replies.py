@@ -46,12 +46,16 @@ def _preview_text(text: str, limit: int | None = None) -> str:
     return "".join(parts)
 
 
+def reply_preview(text: str) -> str:
+    """返信元の発言を、URLや絵文字の途中で切らずに1行にまとめる。"""
+    return _preview_text(text, REPLY_PREVIEW_LENGTH).replace("\n", "").replace("\r", "").rstrip()
+
+
 def format_reply_prefix(name: str, text: str, url: str) -> str:
     """複合絵文字とカスタム絵文字をそれぞれ1文字として引用し、返信元へのリンクを付ける。"""
     # PC版Discordでは空白を挟んだURLも返信元リンクを壊すため、切り詰める前に変換する。
     name = _preview_text(name)
-    preview = _preview_text(text, REPLY_PREVIEW_LENGTH)
-    label = f"***in reply to @{name}:*** {preview}".replace("\n", "").replace("\r", "").rstrip()
+    label = f"***in reply to @{name}:*** {reply_preview(text)}".replace("\n", "").replace("\r", "").rstrip()
     return f"> {link_around_emoji(label, url)}\n"
 
 
