@@ -62,7 +62,7 @@ async def plan_rebuild(board: Board, target_id: int, job: Scan, span: tuple[int,
     after, before = span
     existing = {}
     for key, pid in (await board.store.cards()).items():
-        route = board.route_for(key[0])
+        route = board.route_for(*key)
         if route and route.target_id == target_id and key[1] > after:
             existing[key] = pid
     if any(mid >= before for _, mid in existing):
@@ -103,7 +103,7 @@ async def clean_cards(board: Board, target: Channel, ids: set[int]) -> int:
 async def make_card(board: Board, interaction: discord.Interaction, target: Channel, key: Key) -> discord.ui.LayoutView:
     """確認後の権限・掲載条件を元投稿ごとに再検証する。"""
     sid, mid = key
-    route = board.route_for(sid)
+    route = board.route_for(sid, mid)
     source = await board.channel(sid)
     if not route or not route.enabled or route.target_id != target.id or not accessible(source, interaction, board):
         error = "掲載設定または閲覧権限が変更されました。"

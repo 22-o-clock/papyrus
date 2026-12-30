@@ -24,6 +24,18 @@ class Route(Base):
     enabled: Mapped[bool]
 
 
+class YearRoute(Base):
+    """元投稿の年と監視元に対応する掲載先。従来の設定はそのまま残す。"""
+
+    __tablename__ = "starboard_year_routes"
+    __table_args__ = ({"schema": TALKDATA_SCHEMA},)
+
+    year: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    source_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    target_id: Mapped[int] = mapped_column(BigInteger)
+    enabled: Mapped[bool]
+
+
 class Exclusion(Base):
     """サーバー内で明示的に対象外としたチャンネルまたはスレッド。"""
 
@@ -95,7 +107,8 @@ class BoardStore:
             await connection.run_sync(
                 Base.metadata.create_all,
                 tables=[
-                    cast("Table", model.__table__) for model in (Route, Entry, Exclusion, ReferenceRole, Threshold, PendingCard)
+                    cast("Table", model.__table__)
+                    for model in (Route, YearRoute, Entry, Exclusion, ReferenceRole, Threshold, PendingCard)
                 ],
             )
             routes = {route.source_id: route for route in await session.scalars(select(Route))}
@@ -103,6 +116,11 @@ class BoardStore:
             reference = await session.get(ReferenceRole, guild_id)
             threshold = await session.get(Threshold, guild_id)
             return routes, exclusions, reference.role_id if reference else None, threshold.people if threshold else None
+
+    async def year_routes(self) -> dict[tuple[int, int], YearRoute]:
+        """停止中の年も含めて復元する。"""
+        async with self.session() as session:
+            return {(r.year, r.source_id): r for r in await session.scalars(select(YearRoute))}
 
     async def set_threshold(self, guild_id: int, people: int) -> None:
         """掲載記録には触れず、必要人数だけを保存する。"""
@@ -125,11 +143,15 @@ class BoardStore:
             else:
                 await session.execute(delete(Exclusion).where(Exclusion.channel_id == channel_id))
 
-    async def configure(self, route: Route, *, server: bool = False) -> None:
+    async def configure(self, route: Route | YearRoute, *, server: bool = False) -> None:
         """全体操作時は同じ掲載先の個別設定にも開始・停止を反映する。"""
         async with self.session() as session:
             if server:
-                await session.execute(update(Route).where(Route.target_id == route.target_id).values(enabled=route.enabled))
+                if isinstance(route, YearRoute):
+                    statement = update(YearRoute).where(YearRoute.year == route.year, YearRoute.target_id == route.target_id)
+                else:
+                    statement = update(Route).where(Route.target_id == route.target_id)
+                await session.execute(statement.values(enabled=route.enabled))
             await session.merge(route)
 
     async def lookup(self, source_id: int, message_id: int) -> int | None:

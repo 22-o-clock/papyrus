@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
 from logging import getLogger
 from typing import TYPE_CHECKING
@@ -14,7 +14,8 @@ import discord
 
 from core.exception import ArgumentError
 
-from .database import Route
+from .database import Route, YearRoute
+from .history import bounds, message_year
 from .posts import DEFAULT_THRESHOLD, can_share, divider_file, render_post, summarize_reactions
 
 if TYPE_CHECKING:
@@ -38,6 +39,7 @@ class Board:
         self.runtime = runtime
         self.guild_id = guild_id
         self.routes: dict[int, Route] = {}
+        self.year_routes: dict[tuple[int, int], YearRoute] = {}
         self.exclusions: set[int] = set()
         self.role_id: int | None = None
         self.threshold = DEFAULT_THRESHOLD
@@ -84,9 +86,44 @@ class Board:
         parent = channel.parent_id if isinstance(channel, discord.Thread) else channel.id
         return channel.guild.id == self.guild_id and self.runtime.should_process_chatbot_channel(parent)
 
-    def route_for(self, source_id: int) -> Route | None:
-        """個別の掲載先があれば優先し、新設された場所にも全体設定を適用する。"""
+    def yearly(self, source_id: int, year: int) -> YearRoute | None:
+        """同じ年の個別設定を全体設定より優先する。"""
+        return self.year_routes.get((year, source_id)) or self.year_routes.get((year, self.guild_id))
+
+    def route_for(self, source_id: int, message_id: int) -> Route | YearRoute | None:
+        """年別設定は停止中でも優先し、未設定の年だけ従来の掲載先を使う。"""
+        if self.year_routes and (route := self.yearly(source_id, message_year(message_id))):
+            return route
         return self.routes.get(source_id) or self.routes.get(self.guild_id)
+
+    def routes_for(self, source_id: int) -> list[Route | YearRoute]:
+        """投稿を取得する前に、監視元に対応する全年の設定を列挙する。"""
+        routes: list[Route | YearRoute] = [
+            r
+            for (year, sid), r in self.year_routes.items()
+            if sid == source_id or (sid == self.guild_id and (year, source_id) not in self.year_routes)
+        ]
+        if default := self.routes.get(source_id) or self.routes.get(self.guild_id):
+            routes.append(default)
+        return routes
+
+    def target_span(self, target_id: int | None, span: tuple[int, int]) -> tuple[int, int]:
+        """年専用の掲載先では、対象年以外の履歴を取得しない。"""
+        if target_id is None or any(r.target_id == target_id for r in self.routes.values()):
+            return span
+        for route in self.year_routes.values():
+            if route.target_id == target_id:
+                start, end = bounds(f"{route.year}-01-01", f"{route.year}-12-31", None)
+                after, before = max(start, span[0]), min(end, span[1])
+                if after >= before - 1:
+                    error = f"このスレッドの対象は{route.year}年です。集計期間を確認してください。"
+                    raise ArgumentError(error)
+                return after, before
+        return span
+
+    def targets(self, source_id: int, target_id: int) -> bool:
+        """いずれかの年でこの掲載先が有効か確認する。"""
+        return any(r.enabled and r.target_id == target_id for r in self.routes_for(source_id))
 
     async def set_threshold(self, people: int) -> None:
         """サーバーの必要人数を保存し、次回の判定から使う。"""
@@ -112,7 +149,9 @@ class Board:
         ids = {channel.id}
         if isinstance(channel, discord.Thread):
             ids.add(channel.parent_id)
-        return bool(ids & self.exclusions) or any(route.target_id in ids for route in self.routes.values())
+        return bool(ids & self.exclusions) or any(
+            route.target_id in ids for route in (*self.routes.values(), *self.year_routes.values())
+        )
 
     async def set_excluded(self, channel: Channel | discord.ForumChannel, *, excluded: bool) -> None:
         """除外リストだけを更新し、個別設定や既存の掲載は維持する。"""
@@ -128,7 +167,7 @@ class Board:
 
     def accepts_event(self, guild_id: int | None, channel_id: int, *, deleted: bool = False) -> bool:
         """無関係なサーバーや環境のイベントではDBや履歴にアクセスしない。"""
-        if guild_id != self.guild_id or not self.route_for(channel_id):
+        if guild_id != self.guild_id or not self.routes_for(channel_id):
             return False
         channel = self.bot.get_channel(channel_id)
         if channel is None:
@@ -146,11 +185,29 @@ class Board:
             raise ArgumentError(error)
         return channel
 
-    async def configure(self, source: Channel | None, target: Channel, *, enabled: bool) -> None:
+    async def check_year(self, source: Channel | None, target: Channel, year: int) -> None:
+        """従来の掲載記録が別スレッドに取り残される設定を防ぐ。"""
+        if not isinstance(target, discord.Thread):
+            error = "年を指定するときは掲載先の公開スレッドで実行してください。"
+            raise ArgumentError(error)
+        if any(r.target_id == target.id and r.year != year for r in self.year_routes.values()):
+            error = "このスレッドは別の年の掲載先です。年ごとに別の公開スレッドを指定してください。"
+            raise ArgumentError(error)
+        if not self.routes:
+            return
+        span = bounds(f"{year}-01-01", f"{year}-12-31", None)
+        for sid, mid in await self.store.published(source.id if source else None, *span):
+            if (year, sid) in self.year_routes:
+                continue
+            if (old := self.route_for(sid, mid)) and old.target_id != target.id:
+                error = f"{year}年の掲載が <#{old.target_id}> にあります。既存の掲載先で設定してください。"
+                raise ArgumentError(error)
+
+    async def configure(self, source: Channel | None, target: Channel, *, enabled: bool, year: int | None = None) -> None:
         """監視元を登録または停止する。既存の掲載履歴を別の場所に流用しない。"""
         key = source.id if source else self.guild_id
-        async with self.settings_lock:
-            current = self.route_for(key)
+        async with self.settings_lock, AsyncExitStack() as stack:
+            current = self.yearly(key, year) if year is not None else self.routes.get(key) or self.routes.get(self.guild_id)
             if (source and not self.allowed(source)) or not self.allowed(target):
                 error = "本番とテスト用チャンネルを分けて指定してください。"
                 raise ArgumentError(error)
@@ -165,26 +222,49 @@ class Board:
                     validate_pair(source, target, role_id=self.role_id)
                 else:
                     validate_target(target)
-            route = Route(source_id=key, target_id=target.id, enabled=enabled)
-            await self.store.configure(route, server=source is None)
-            if source is None:
-                for other in self.routes.values():
-                    if other.target_id == target.id:
-                        other.enabled = enabled
-            self.routes[key] = route
+            if year is not None and current is None:
+                # 送信中のカードも記録されてから、既掲載分との衝突を確認する。
+                for lock in list(self.locks.values()):
+                    await stack.enter_async_context(lock)
+                await self.check_year(source, target, year)
+            await self.save_route(key, target.id, year, enabled=enabled)
 
-    async def refresh(self, source_id: int, message_id: int, *, deleted: bool = False, existing: bool = False) -> str:
+    async def save_route(self, key: int, target_id: int, year: int | None, *, enabled: bool) -> None:
+        """保存に成功した範囲だけ、メモリ上の開始・停止状態も更新する。"""
+        server = key == self.guild_id
+        if year is None:
+            default = Route(source_id=key, target_id=target_id, enabled=enabled)
+            await self.store.configure(default, server=server)
+            self.routes[key] = default
+            scope = self.routes.values()
+        else:
+            route = YearRoute(year=year, source_id=key, target_id=target_id, enabled=enabled)
+            await self.store.configure(route, server=server)
+            self.year_routes[year, key] = route
+            scope = (r for r in self.year_routes.values() if r.year == year)
+        if server:
+            for other in scope:
+                if other.target_id == target_id:
+                    other.enabled = enabled
+
+    async def refresh(
+        self, source_id: int, message_id: int, *, deleted: bool = False, existing: bool = False, target_id: int | None = None
+    ) -> str:
         """リアクションの増減を差分加算せず、投稿を再取得して同じ掲載先へ反映する。"""
-        if not self.route_for(source_id):
+        if not self.route_for(source_id, message_id):
             return "対象外"
         # 再構築の切替中は新しい更新を待たせ、完了後に最新の状態を取得する。
         async with self.settings_lock:
             lock = self.locks[source_id]
         async with lock:
-            route = self.route_for(source_id)
+            route = self.route_for(source_id, message_id)
             if not route or (not route.enabled and not deleted):
                 return "停止中"
-            if source_id == route.target_id or (not deleted and source_id in self.exclusions):
+            if (
+                (target_id is not None and route.target_id != target_id)
+                or source_id == route.target_id
+                or (not deleted and source_id in self.exclusions)
+            ):
                 return "対象外"
             previous = await self.store.lookup(source_id, message_id)
             if (existing or deleted) and not previous:
@@ -204,7 +284,10 @@ class Board:
             or (isinstance(source, discord.Thread) and (source.is_private() or source.parent is None))
         ):
             return "対象外"
-        if (source_id not in self.routes or self.role_id is not None) and not can_share(source, target, role_id=self.role_id):
+        route = self.route_for(source_id, message_id)
+        if (not route or route.source_id != source_id or self.role_id is not None) and not can_share(
+            source, target, role_id=self.role_id
+        ):
             return "対象外"
         try:
             message = await source.fetch_message(message_id)
@@ -236,8 +319,8 @@ class Board:
         self, target: Channel, message: discord.Message, view: discord.ui.LayoutView, previous: int | None
     ) -> str:
         """掲載先が削除された場合は新規作成し、それ以外は同じ投稿を更新する。"""
-        route = self.route_for(message.channel.id)
-        if not route or not route.enabled or self.excluded(message.channel):
+        route = self.route_for(message.channel.id, message.id)
+        if not route or not route.enabled or route.target_id != target.id or self.excluded(message.channel):
             return "停止中"
         mentions = discord.AllowedMentions.none()
         if previous:

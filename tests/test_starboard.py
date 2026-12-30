@@ -206,6 +206,8 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         self.bot.fetch_application_emojis = AsyncMock(return_value=[])
         self.bot.create_application_emoji = AsyncMock()
         self.store = Mock(spec=BoardStore)
+        self.store.year_routes.return_value = {}
+        self.store.published.return_value = []
         entries: dict[tuple[int, int], int | None] = {}
 
         async def record(channel: int, mid: int, post: int | None) -> None:
@@ -216,6 +218,111 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         runtime = RuntimeEnvironment(BotEnvironment.DEBUG, ("starboard",), frozenset({10}), 2, 3)
         self.board = Board(self.bot, self.store, runtime, guild.id)
         self.board.routes[10] = Route(source_id=10, target_id=11, enabled=True)
+
+    def new_year(self) -> tuple[Mock, Mock, Mock]:
+        """日本時間の年越しを挟む元投稿と、新年の掲載先を用意する。"""
+        target = Mock(spec=discord.Thread, id=12, parent_id=10, guild=self.source.guild)
+        target.is_private.return_value = False
+        target.send = AsyncMock(return_value=AsyncMock(id=24))
+        target.get_partial_message.return_value = AsyncMock()
+        self.bot.get_channel.side_effect = {10: self.source, 11: self.target, 12: target}.get
+        first = message()
+        first.id = discord.utils.time_snowflake(datetime.datetime(2026, 12, 31, 15, tzinfo=datetime.UTC))
+        last = message()
+        last.id = first.id - 1
+        self.source.fetch_message.side_effect = {first.id: first, last.id: last}.__getitem__
+        return target, last, first
+
+    async def test_yearly_setup_pause_and_deletion(self) -> None:
+        """元投稿の日本時間で振り分け、停止中も削除だけは同じ年に反映する。"""
+        target, last, first = self.new_year()
+        self.board.routes.clear()
+        cog = object.__new__(Starboard)
+        cog.board = self.board
+        interaction = Mock(
+            channel_id=target.id, guild=self.source.guild, response=AsyncMock(), edit_original_response=AsyncMock()
+        )
+        await AsyncMock(wraps=Starboard.configure.callback)(cog, interaction, year=2027)
+        self.assertEqual(await self.board.refresh(10, last.id), "対象外")
+        await self.board.configure(None, self.target, enabled=True, year=2026)
+        self.assertTrue(self.board.accepts_event(1, 10))
+        self.assertFalse(self.board.accepts_event(1, 11))
+        self.assertFalse(self.board.accepts_event(1, 12))
+        for msg in (last, first):
+            self.assertEqual(await self.board.refresh(10, msg.id), "新規")
+        self.target.send.assert_awaited_once()
+        target.send.assert_awaited_once()
+        await AsyncMock(wraps=Starboard.pause.callback)(cog, interaction, year=2027)
+        self.store.initialize.return_value = ({}, set(), None, None)
+        self.store.year_routes.return_value = self.board.year_routes
+        self.board.year_routes = {}
+        await cog.cog_load()
+        self.assertEqual(await self.board.refresh(10, last.id, existing=True), "更新")
+        self.assertEqual(await self.board.refresh(10, first.id), "停止中")
+        self.assertEqual(await self.board.refresh(10, first.id, deleted=True), "取り下げ")
+        target.get_partial_message.assert_called_once_with(24)
+        target.get_partial_message.return_value.delete.assert_awaited_once()
+        self.post.delete.assert_not_awaited()
+        await self.board.configure(None, target, enabled=True, year=2027)
+        self.assertEqual(await self.board.refresh(10, first.id), "新規")
+
+    async def test_yearly_override_keeps_default_and_protects_existing_cards(self) -> None:
+        """従来の掲載を保護し、停止した年の更新を既定の掲載先に流さない。"""
+        target, last, first = self.new_year()
+        self.store.published.return_value = [(10, first.id)]
+        with self.assertRaisesRegex(ArgumentError, "<#11>"):
+            await self.board.configure(None, target, enabled=True, year=2027)
+        self.store.published.assert_awaited_once_with(None, *bounds("2027-01-01", "2027-12-31", None))
+        self.store.configure.assert_not_awaited()
+        self.store.published.return_value = []
+        await self.board.configure(self.source, target, enabled=True, year=2027)
+        await self.board.configure(self.source, target, enabled=False, year=2027)
+        self.assertEqual(await self.board.refresh(10, first.id), "停止中")
+        self.assertEqual(await self.board.refresh(10, last.id), "新規")
+        self.target.send.assert_awaited_once()
+        with self.assertRaises(ArgumentError):
+            await self.board.configure(None, self.source, enabled=True, year=2026)
+        with self.assertRaises(ArgumentError):
+            await self.board.configure(None, target, enabled=True, year=2026)
+        with self.assertRaises(ArgumentError):
+            await self.board.configure(self.source, self.target, enabled=True, year=2027)
+
+    async def test_yearly_scans_only_process_current_thread(self) -> None:
+        """年をまたぐ期間でも比較・取り込み・同期・並べ直しは実行先に限定する。"""
+        target, last, first = self.new_year()
+        await self.board.configure(None, self.target, enabled=True)
+        await self.board.configure(None, target, enabled=True, year=2027)
+        self.source.history.return_value = MagicMock()
+        self.source.history.return_value.__aiter__.return_value = [last, first]
+        span = bounds("2026-12-31", "2027-01-01", None)
+        self.assertEqual(self.board.target_span(12, span), (last.id, span[1]))
+        self.assertEqual(self.board.target_span(11, span), span)
+        with self.assertRaises(ArgumentError):
+            self.board.target_span(12, bounds("2026-01-01", "2026-12-31", None))
+        records = [(10, last.id), (10, first.id)]
+        self.store.published.return_value = records
+        self.store.cards.return_value = dict.fromkeys(records, 23)
+        self.store.pending_cards.return_value = set()
+        cog = object.__new__(Starboard)
+        cog.board = self.board
+        interaction = Mock(channel_id=11, channel=self.target, guild=self.source.guild)
+        for job in (Scan("preview"), Scan("compare"), Scan("backfill"), Scan("sync"), Scan("rebuild")):
+            await cog.check_scan(interaction, None, job)
+            if job.mode == "compare":
+                await job.prepare_comparison(self.board, None, span)
+            await job.run(self.board, self.source, span)
+            self.assertEqual(job.checked, 1)
+            self.assertEqual(job.last_checked, last.id)
+            if job.mode == "compare":
+                self.assertEqual(job.counts["継続"], 1)
+                self.assertEqual(job.unmatched, set())
+            if job.mode == "rebuild":
+                plan = await plan_rebuild(self.board, 11, job, span)
+                self.assertEqual(plan.existing, {(10, last.id): 23})
+                self.assertEqual(plan.candidates, ((10, last.id),))
+        self.target.send.assert_awaited_once()
+        self.post.edit.assert_awaited_once()
+        target.send.assert_not_awaited()
 
     async def test_refresh_deduplication_and_withdrawal(self) -> None:
         """最多の絵文字が変わっても1件だけ更新し、実人数が4人以下になったら取り下げる。"""
@@ -515,7 +622,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         sources = await server_sources(self.board, interaction, job, (0, 200))
         with patch.object(self.board, "refresh", return_value="更新") as refresh:
             await job.run(self.board, sources, (0, 200))
-            refresh.assert_awaited_once_with(10, 100, existing=True)
+            refresh.assert_awaited_once_with(10, 100, existing=True, target_id=None)
         self.store.published.assert_awaited_once_with(None, 0, 200)
         self.source.history.assert_not_called()
 
@@ -697,7 +804,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         self.source.history.return_value = MagicMock()
         self.source.history.return_value.__aiter__.return_value = [self.msg, other]
         self.store.published.return_value = [(10, 100), (10, 102), (12, 103)]
-        job = Scan("compare")
+        job = Scan("compare", target_id=11)
         await job.prepare_comparison(self.board, 10, (0, 200))
         await job.run(self.board, self.source, (0, 200))
         self.assertEqual(job.unmatched, {102})
@@ -861,7 +968,8 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
             yield second
             loaded.set()
 
-        async def refresh(source_id: int, message_id: int, *, existing: bool) -> str:
+        async def refresh(source_id: int, message_id: int, *, existing: bool, target_id: int | None) -> str:
+            self.assertIsNone(target_id)
             self.assertEqual(source_id, self.source.id)
             self.assertFalse(existing)
             if message_id == self.msg.id:
