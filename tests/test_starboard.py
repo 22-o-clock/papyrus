@@ -207,6 +207,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         self.bot.create_application_emoji = AsyncMock()
         self.store = Mock(spec=BoardStore)
         self.store.year_routes.return_value = {}
+        self.store.card_targets.return_value = {}
         self.store.published.return_value = []
         entries: dict[tuple[int, int], int | None] = {}
 
@@ -286,6 +287,135 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
             await self.board.configure(None, target, enabled=True, year=2026)
         with self.assertRaises(ArgumentError):
             await self.board.configure(self.source, self.target, enabled=True, year=2027)
+
+    async def test_replace_year_preserves_old_card_after_restart(self) -> None:
+        """既存カードは旧スレッドで更新・削除し、新規掲載だけを新スレッドに送る。"""
+        target, _, first = self.new_year()
+        self.board.routes.clear()
+        await self.board.configure(None, self.target, enabled=True, year=2027)
+        self.assertEqual(await self.board.refresh(10, first.id), "新規")
+        self.store.published.return_value = [(10, first.id)]
+        await self.board.configure(None, self.target, enabled=False, year=2027)
+        with self.assertRaisesRegex(ArgumentError, "replace:true"):
+            await self.board.configure(None, target, enabled=True, year=2027)
+        cog = object.__new__(Starboard)
+        cog.board = self.board
+        interaction = Mock(channel_id=12, guild=self.source.guild, response=AsyncMock(), edit_original_response=AsyncMock())
+        await AsyncMock(wraps=Starboard.configure.callback)(cog, interaction, year=2027, replace=True)
+        self.assertEqual(self.store.configure.await_args.kwargs["keep"], {(10, first.id): 11})
+        self.store.initialize.return_value = ({}, set(), None, None)
+        self.store.year_routes.return_value = self.board.year_routes.copy()
+        self.store.card_targets.return_value = self.board.card_targets.copy()
+        self.board.card_targets.clear()
+        self.board.year_routes.clear()
+        await cog.cog_load()
+        self.assertEqual(await self.board.refresh(10, first.id, existing=True), "更新")
+        self.post.edit.assert_awaited_once()
+        self.assertEqual(await self.board.refresh(10, first.id, target_id=12), "対象外")
+        target.send.assert_not_awaited()
+        second = message()
+        second.id = first.id + 1
+        self.source.fetch_message.side_effect = {second.id: second, first.id: first}.__getitem__
+        self.assertEqual(await self.board.refresh(10, second.id), "新規")
+        target.send.assert_awaited_once()
+        self.assertEqual(await self.board.refresh(10, first.id, deleted=True), "取り下げ")
+        self.post.delete.assert_awaited_once()
+        self.assertEqual(self.board.card_targets, {})
+        self.assertEqual(await self.board.refresh(10, first.id), "新規")
+        self.assertEqual(target.send.await_count, 2)
+
+    async def test_old_cards_are_not_imported_or_rebuilt_at_new_target(self) -> None:
+        """別の場所で掲載したカードは新しい掲載先の取り込みや再構築に含めない。"""
+        target, _, first = self.new_year()
+        await self.board.refresh(10, first.id)
+        self.store.published.return_value = [(10, first.id)]
+        self.store.cards.return_value = {(10, first.id): 23}
+        self.store.pending_cards.return_value = set()
+        await self.board.configure(None, target, enabled=True, year=2027, replace=True)
+        self.source.history.return_value = MagicMock()
+        self.source.history.return_value.__aiter__.return_value = [first]
+        span = bounds("2027-01-01", "2027-12-31", None)
+        for job in (Scan("backfill", target_id=12), Scan("sync", target_id=12), Scan("rebuild", target_id=12)):
+            await job.run(self.board, self.source, span)
+            self.assertEqual(job.checked, 0)
+            if job.mode == "rebuild":
+                plan = await plan_rebuild(self.board, 12, job, span)
+                self.assertEqual(plan.existing, {})
+                self.assertEqual(plan.candidates, ())
+        self.post.edit.side_effect = discord.NotFound(Mock(status=404), "Unknown Message")
+        self.assertEqual(await self.board.refresh(10, first.id), "取り下げ")
+        self.assertIsNone(await self.store.lookup(10, first.id))
+        self.assertEqual(self.board.card_targets, {})
+        self.target.send.assert_awaited_once()
+        target.send.assert_not_awaited()
+
+    async def test_unset_exact_year_and_fallback(self) -> None:
+        """個別設定を明示した場合だけ解除し、年別全体、従来設定へ順に戻す。"""
+        target, _, first = self.new_year()
+        await self.board.configure(None, target, enabled=True, year=2027)
+        with self.assertRaises(ArgumentError):
+            await self.board.unset(self.source, target, 2027)
+        await self.board.configure(self.source, self.target, enabled=True, year=2027, replace=True)
+        with self.assertRaises(ArgumentError):
+            await self.board.unset(self.source, target, 2027)
+        cog = object.__new__(Starboard)
+        cog.board = self.board
+        interaction = Mock(channel_id=11, response=AsyncMock(), edit_original_response=AsyncMock())
+        await AsyncMock(wraps=Starboard.unset.callback)(cog, interaction, source=self.source, year=2027)
+        self.assertIn("<#12>", interaction.edit_original_response.await_args.kwargs["content"])
+        self.assertTrue(self.store.configure.await_args.kwargs["remove"])
+        self.assertNotIn((2027, 10), self.board.year_routes)
+        self.assertEqual(self.board.route_for(10, first.id), self.board.year_routes[2027, 1])
+        await self.board.unset(None, target, 2027)
+        self.assertEqual(self.board.route_for(10, first.id), self.board.routes[10])
+
+    async def test_unset_last_route_preserves_deletion_and_allows_new_target(self) -> None:
+        """設定がなくなっても元投稿の削除を追跡し、解除済みの年を再設定できる。"""
+        target, _, first = self.new_year()
+        self.board.routes.clear()
+        await self.board.configure(self.source, target, enabled=True, year=2027)
+        await self.board.refresh(10, first.id)
+        self.store.published.return_value = [(10, first.id)]
+        await self.board.unset(self.source, target, 2027)
+        self.assertFalse(self.board.accepts_event(1, 10))
+        self.assertTrue(self.board.accepts_event(1, 10, deleted=True))
+        self.assertEqual(await self.board.refresh(10, first.id + 1), "対象外")
+        self.assertEqual(await self.board.refresh(10, first.id, deleted=True), "取り下げ")
+        target.get_partial_message.return_value.delete.assert_awaited_once()
+        self.assertFalse(self.board.accepts_event(1, 10, deleted=True))
+        await self.board.configure(self.source, self.target, enabled=True, year=2027)
+        self.assertEqual(await self.board.refresh(10, first.id), "新規")
+        self.target.send.assert_awaited_once()
+
+    async def test_change_default_and_unset_do_not_change_yearly_settings(self) -> None:
+        """年を省略した変更・解除では年別設定とその年の既掲載分を維持する。"""
+        target, last, first = self.new_year()
+        await self.board.configure(None, self.target, enabled=True, year=2026)
+        self.store.published.return_value = [(10, last.id), (10, first.id)]
+        await self.board.configure(self.source, target, enabled=True, replace=True)
+        self.assertEqual(self.board.card_targets, {(10, first.id): 11})
+        self.assertEqual(self.board.route_for(10, first.id + 1), self.board.routes[10])
+        self.assertEqual(self.board.routes[10].target_id, 12)
+        await self.board.unset(self.source, target, None)
+        self.assertIsNone(self.board.route_for(10, first.id + 1))
+        self.assertEqual(self.board.route_for(10, last.id), self.board.year_routes[2026, 1])
+
+    async def test_change_validation_and_failed_save_leave_settings_intact(self) -> None:
+        """変更先を再検証し、保存失敗時は設定とカードの所在を変えない。"""
+        target, _, first = self.new_year()
+        self.store.published.return_value = [(10, first.id)]
+        target.is_private.return_value = True
+        with self.assertRaises(ArgumentError):
+            await self.board.configure(self.source, target, enabled=True, replace=True)
+        self.store.configure.assert_not_awaited()
+        target.is_private.return_value = False
+        self.store.configure.side_effect = RuntimeError
+        with self.assertRaises(RuntimeError):
+            await self.board.configure(self.source, target, enabled=True, replace=True)
+        with self.assertRaises(RuntimeError):
+            await self.board.unset(self.source, self.target, None)
+        self.assertEqual(self.board.routes[10].target_id, 11)
+        self.assertEqual(self.board.card_targets, {})
 
     async def test_yearly_scans_only_process_current_thread(self) -> None:
         """年をまたぐ期間でも比較・取り込み・同期・並べ直しは実行先に限定する。"""

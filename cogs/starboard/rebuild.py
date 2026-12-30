@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from logging import getLogger
 from typing import TYPE_CHECKING
@@ -161,9 +161,7 @@ class RebuildView(discord.ui.View):
     async def execute(self, interaction: discord.Interaction) -> str:
         """掲載中は設定とリアルタイム更新を待たせ、確認時の内容が変わったら止める。"""
         board = self.cog.board
-        async with board.settings_lock, AsyncExitStack() as stack:
-            for lock in list(board.locks.values()):
-                await stack.enter_async_context(lock)
+        async with board.exclusive():
             await self.cog.check_scan(interaction, None, self.job)
             if await plan_rebuild(board, self.plan.target_id, self.job, self.plan.span) != self.plan:
                 error = "設定や掲載内容が変わりました。再度 rebuild を実行してください。"

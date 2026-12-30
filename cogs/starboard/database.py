@@ -76,6 +76,20 @@ class Entry(Base):
     post_id: Mapped[int] = mapped_column(BigInteger)
 
 
+type CardTargets = dict[tuple[int, int], int]
+
+
+class CardTarget(Base):
+    """設定を変更・解除した後も、既掲載のカードが実際にある場所を保持する。"""
+
+    __tablename__ = "starboard_card_targets"
+    __table_args__ = ({"schema": TALKDATA_SCHEMA},)
+
+    source_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    target_id: Mapped[int] = mapped_column(BigInteger)
+
+
 class PendingCard(Base):
     """再構築の途中で作成したカード、または切替後に削除を待つ旧カード。"""
 
@@ -108,7 +122,7 @@ class BoardStore:
                 Base.metadata.create_all,
                 tables=[
                     cast("Table", model.__table__)
-                    for model in (Route, YearRoute, Entry, Exclusion, ReferenceRole, Threshold, PendingCard)
+                    for model in (Route, YearRoute, Entry, CardTarget, Exclusion, ReferenceRole, Threshold, PendingCard)
                 ],
             )
             routes = {route.source_id: route for route in await session.scalars(select(Route))}
@@ -121,6 +135,11 @@ class BoardStore:
         """停止中の年も含めて復元する。"""
         async with self.session() as session:
             return {(r.year, r.source_id): r for r in await session.scalars(select(YearRoute))}
+
+    async def card_targets(self) -> CardTargets:
+        """設定から掲載先を復元できなくなったカードの所在を読み込む。"""
+        async with self.session() as session:
+            return {(r.source_id, r.message_id): r.target_id for r in await session.scalars(select(CardTarget))}
 
     async def set_threshold(self, guild_id: int, people: int) -> None:
         """掲載記録には触れず、必要人数だけを保存する。"""
@@ -143,9 +162,21 @@ class BoardStore:
             else:
                 await session.execute(delete(Exclusion).where(Exclusion.channel_id == channel_id))
 
-    async def configure(self, route: Route | YearRoute, *, server: bool = False) -> None:
-        """全体操作時は同じ掲載先の個別設定にも開始・停止を反映する。"""
+    async def configure(
+        self, route: Route | YearRoute, *, server: bool = False, keep: CardTargets | None = None, remove: bool = False
+    ) -> None:
+        """旧カードの所在と設定を同時に確定する。解除時は指定した1行だけを消す。"""
         async with self.session() as session:
+            if keep:
+                session.add_all(CardTarget(source_id=sid, message_id=mid, target_id=tid) for (sid, mid), tid in keep.items())
+            if remove:
+                if isinstance(route, YearRoute):
+                    await session.execute(
+                        delete(YearRoute).where(YearRoute.year == route.year, YearRoute.source_id == route.source_id)
+                    )
+                else:
+                    await session.execute(delete(Route).where(Route.source_id == route.source_id))
+                return
             if server:
                 if isinstance(route, YearRoute):
                     statement = update(YearRoute).where(YearRoute.year == route.year, YearRoute.target_id == route.target_id)
@@ -164,6 +195,9 @@ class BoardStore:
         """投稿の成功後に対応を保存し、取り下げ時は削除する。"""
         async with self.session() as session:
             if post_id is None:
+                await session.execute(
+                    delete(CardTarget).where(CardTarget.source_id == source_id, CardTarget.message_id == message_id)
+                )
                 await session.execute(delete(Entry).where(Entry.source_id == source_id, Entry.message_id == message_id))
             else:
                 await session.merge(Entry(source_id=source_id, message_id=message_id, post_id=post_id))
