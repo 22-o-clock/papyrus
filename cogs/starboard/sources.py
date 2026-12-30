@@ -57,10 +57,9 @@ async def server_sources(board: Board, interaction: discord.Interaction, job: Sc
     for place in {p.id: p for p in places}.values():
         if not eligible(place):
             continue
-        route = board.route_for(place.id)
-        if not preview and (not route or not route.enabled or route.target_id != target.id):
+        if not preview and not board.targets(place.id, target.id):
             continue
-        check_target = not preview or (route is not None and route.target_id == target.id)
+        check_target = not preview or any(r.target_id == target.id for r in board.routes_for(place.id))
         permitted = can_share(place, target, role_id=board.role_id) if check_target else role_can_read(place, board.role_id)
         if not permitted:
             job.denied += 1
@@ -75,8 +74,7 @@ async def published_sources(board: Board, job: Scan, target: Channel, span: tupl
     job.published = await board.store.published(None, *span)
     places: list[Channel] = []
     for sid in dict.fromkeys(sid for sid, _ in job.published):
-        route = board.route_for(sid)
-        if not route or not route.enabled or route.target_id != target.id or sid in board.exclusions:
+        if not board.targets(sid, target.id) or sid in board.exclusions:
             continue
         try:
             source = board.bot.get_channel(sid) or await board.bot.fetch_channel(sid)

@@ -48,6 +48,11 @@ async def inspect_reactions(message: discord.Message, slots: asyncio.Semaphore, 
             return "失敗"
 
 
+def message_year(message_id: int) -> int:
+    """編集や削除のイベントでも元投稿の日本時間の年を使う。"""
+    return discord.utils.snowflake_time(message_id).astimezone(JST).year
+
+
 def bounds(start: str | None, end: str | None, after_id: str | None) -> tuple[int, int]:
     """JSTの開始日と終了日を両端とも含むよう、排他的な投稿IDの範囲に変換する。"""
     try:
@@ -72,6 +77,7 @@ class Scan:
 
     mode: Mode
     checked: int = 0
+    target_id: int | None = None
     counts: Counter[str] = field(default_factory=Counter)
     samples: list[discord.ui.LayoutView] = field(default_factory=list)
     last_checked: int | None = None
@@ -88,13 +94,12 @@ class Scan:
 
     async def prepare_comparison(self, board: Board, source_id: int | None, span: tuple[int, int]) -> None:
         """同じ掲載先・期間の記録を保持し、除外や権限変更で読めない場所も照合対象に残す。"""
-        route = board.route_for(source_id if source_id is not None else board.guild_id)
-        if route is None:
+        if self.target_id is None:
             error = "比較する掲載先が設定されていません。"
             raise ArgumentError(error)
         records = await board.store.published(source_id, *span)
         self.unmatched = {
-            mid for sid, mid in records if (current := board.route_for(sid)) and current.target_id == route.target_id
+            mid for sid, mid in records if (current := board.route_for(sid, mid)) and current.target_id == self.target_id
         }
 
     def final_summary(self) -> str:
@@ -156,13 +161,18 @@ class Scan:
             yield sid, mid, message
             await advance(sid)
 
-    async def prefetch(self, items: AsyncIterator[Item], queue: asyncio.Queue[Pending], threshold: int) -> None:
+    async def prefetch(self, board: Board, items: AsyncIterator[Item], queue: asyncio.Queue[Pending]) -> None:
         """履歴を先読みし、掲載を伴わない人数確認だけを並行する。"""
+        threshold = board.threshold
         slots = asyncio.Semaphore(REACTION_CONCURRENCY)
         try:
             async with asyncio.TaskGroup() as reads:
                 async for item in items:
-                    message = item[2]
+                    source_id, message_id, message = item
+                    if self.target_id is not None:
+                        route = board.route_for(source_id, message_id)
+                        if not route or route.target_id != self.target_id or (not route.enabled and self.mode != "preview"):
+                            continue
                     check = None
                     if self.mode in ("preview", "compare", "rebuild") and message and candidate(message, threshold):
                         check = reads.create_task(inspect_reactions(message, slots, threshold))
@@ -202,7 +212,7 @@ class Scan:
             await self.preview(board, message, await check, on_sample)
         elif message is None or (self.mode == "backfill" and candidate(message, board.threshold)):
             try:
-                result = await board.refresh(source_id, message_id, existing=self.mode == "sync")
+                result = await board.refresh(source_id, message_id, existing=self.mode == "sync", target_id=self.target_id)
                 self.counts[result] += 1
             except discord.HTTPException:
                 self.counts["失敗"] += 1
@@ -222,7 +232,7 @@ class Scan:
         queue = asyncio.Queue[Pending](maxsize=HISTORY_BUFFER)
         sources = source if isinstance(source, list) else [source]
         items = self.sync_items(board, sources, span) if self.mode == "sync" else self.items(sources, span)
-        reader = asyncio.create_task(self.prefetch(items, queue, board.threshold))
+        reader = asyncio.create_task(self.prefetch(board, items, queue))
         try:
             while True:
                 try:

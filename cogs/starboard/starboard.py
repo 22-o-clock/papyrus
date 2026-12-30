@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 
 logger = getLogger(__name__)
 PROGRESS_SECONDS = 10
+# 掲載記録の符号付き64ビットIDで年末まで扱える範囲。
+Year = app_commands.Range[int, 2015, 2083]
+YEAR_DESCRIPTION = "元投稿の年 (日本時間)。省略すると年別設定のない年に適用"
 PERIOD = {
     "source": "省略時はサーバー全体。チャンネルまたは公開スレッドを指定するとその場所のみ",
     "start": f"開始日 YYYY-MM-DD (日本時間、省略時は終了日を含む{DEFAULT_DAYS}日間)",
@@ -53,8 +56,10 @@ class Starboard(commands.Cog):
         self.board.routes, self.board.exclusions, self.board.role_id, threshold = await self.board.store.initialize(
             self.board.guild_id
         )
+        self.board.year_routes = await self.board.store.year_routes()
+        self.board.card_targets = await self.board.store.card_targets()
         self.board.threshold = threshold if threshold is not None else DEFAULT_THRESHOLD
-        logger.info("Loaded %d starboard routes", len(self.board.routes))
+        logger.info("Loaded %d starboard routes", len(self.board.routes) + len(self.board.year_routes))
 
     async def interaction_check(self, interaction: Interaction) -> bool:
         """Bot管理者に限定し、テスト用の操作場所も検証する。"""
@@ -130,30 +135,68 @@ class Starboard(commands.Cog):
         )
 
     @starboard.command(name="setup", description="サーバー全体または指定した場所の殿堂入り投稿をここに掲載します。")
-    @app_commands.describe(source=PERIOD["source"])
-    async def configure(self, interaction: Interaction, source: TextChannel | Thread | None = None) -> None:
+    @app_commands.describe(
+        source=PERIOD["source"], year=YEAR_DESCRIPTION, replace="既掲載分は元の場所に残して、新規掲載先をここに変更する"
+    )
+    async def configure(
+        self,
+        interaction: Interaction,
+        source: TextChannel | Thread | None = None,
+        year: Year | None = None,
+        *,
+        replace: bool = False,
+    ) -> None:
         """実行した場所を掲載先に設定する。"""
         self.check_reference_role(interaction.guild)
         if source:
             self.check_source(interaction, source)
         await interaction.response.defer(ephemeral=True, thinking=True)
         target = await self.board.channel(interaction.channel_id or 0)
-        await self.board.configure(source, target, enabled=True)
+        await self.board.configure(source, target, enabled=True, year=year, replace=replace)
+        scope = f"{year}年の" if year else "年別設定のない年の"
         await interaction.edit_original_response(
             content=f"{source.mention if source else 'サーバー全体の対象チャンネル'} で本人とBotを除く"
             f"{self.board.threshold}人以上が"
-            "絵文字の種類を問わず反応した投稿をここに掲載します。"
-            "過去分は /starboard preview で確認し、backfill で掲載できます。",
+            f"絵文字の種類を問わず反応した{scope}投稿をここに掲載します。"
+            "既掲載分は元の場所に残ります。過去分は /starboard preview で確認し、backfill で掲載できます。",
         )
 
     @starboard.command(name="pause", description="指定した場所からの掲載と更新を停止します。元投稿の削除は反映します。")
-    @app_commands.describe(source=PERIOD["source"])
-    async def pause(self, interaction: Interaction, source: TextChannel | Thread | None = None) -> None:
+    @app_commands.describe(source=PERIOD["source"], year=YEAR_DESCRIPTION)
+    async def pause(
+        self,
+        interaction: Interaction,
+        source: TextChannel | Thread | None = None,
+        year: Year | None = None,
+    ) -> None:
         """再開には同じ組み合わせでsetupを使う。"""
         await interaction.response.defer(ephemeral=True, thinking=True)
         target = await self.board.channel(interaction.channel_id or 0)
-        await self.board.configure(source, target, enabled=False)
-        await interaction.edit_original_response(content="掲載を停止しました。同じ場所で setup を実行すると再開します。")
+        await self.board.configure(source, target, enabled=False, year=year)
+        scope = f"{year}年の" if year else "年別設定のない年の"
+        command = f"/starboard setup year:{year}" if year else "/starboard setup"
+        await interaction.edit_original_response(
+            content=f"{scope}掲載を停止しました。同じ場所で {command} を実行すると再開します。"
+        )
+
+    @starboard.command(name="unset", description="この掲載先の設定を解除します。既掲載分は削除しません。")
+    @app_commands.describe(source=PERIOD["source"], year="解除する年。省略すると年指定なしの設定だけを解除")
+    async def unset(
+        self, interaction: Interaction, source: TextChannel | Thread | None = None, year: Year | None = None
+    ) -> None:
+        """設定の継承で意図せず別の場所に掲載されないよう、解除後の状態を案内する。"""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        target = await self.board.channel(interaction.channel_id or 0)
+        fallback = await self.board.unset(source, target, year)
+        scope = f"{year}年" if year else "年指定なし"
+        status = "ほかに設定のない場所では新規掲載を停止します。"
+        if fallback and fallback.enabled:
+            status = f"新規掲載には <#{fallback.target_id}> の設定が適用されます。"
+        await interaction.edit_original_response(
+            content=f"{source.mention if source else 'サーバー全体'} の{scope}の設定を解除しました。"
+            f"既掲載分は残ります。{status}ほかの設定は維持されます。",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @starboard.command(name="exclude", description="殿堂入りの対象から指定した場所と配下のスレッドを除外します。")
     async def exclude(self, interaction: Interaction, source: TextChannel | ForumChannel | Thread) -> None:
@@ -185,13 +228,17 @@ class Starboard(commands.Cog):
         self.check_reference_role(interaction.guild)
         if source:
             self.check_source(interaction, source)
+        key = source.id if source else self.board.guild_id
+        target_id = interaction.channel_id or 0
         if job.mode == "preview":
+            if self.board.year_routes and any(route.target_id == target_id for route in self.board.routes_for(key)):
+                job.target_id = target_id
             return
-        route = self.board.route_for(source.id if source else self.board.guild_id)
-        if not route or not route.enabled or route.target_id != interaction.channel_id:
+        if not self.board.targets(key, target_id):
             error = "掲載先で同じ範囲の setup を実行してから、同じ場所で操作してください。"
             raise ArgumentError(error)
-        target = await self.board.channel(route.target_id)
+        job.target_id = target_id
+        target = await self.board.channel(target_id)
         if source:
             validate_pair(source, target, role_id=self.board.role_id)
         else:
@@ -200,6 +247,7 @@ class Starboard(commands.Cog):
     async def scan(self, interaction: Interaction, source: Channel | None, job: Scan, span: tuple[int, int]) -> None:
         """同時走査と掲載先の取り違えを防ぎ、結果は実行者だけに返す。"""
         await self.check_scan(interaction, source, job)
+        span = self.board.target_span(job.target_id, span)
         label = f"{source.mention if source else 'サーバー全体'} (条件 {self.board.threshold}人以上)"
         if self.scan_lock.locked():
             error = "別の集計または設定変更が終わってから再実行してください。"
